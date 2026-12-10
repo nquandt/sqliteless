@@ -122,7 +122,20 @@ func NewGateway(ctx context.Context, o Options, upstream *url.URL, log *slog.Log
 	return g
 }
 
+// rootPaths are the database endpoints a client reaches when its URL lacks the
+// database segment or its trailing slash: libSQL clients resolve "v2/pipeline"
+// against "http://host/app" as "/v2/pipeline". One deployment serves one
+// database, so these mean that database.
+var rootPaths = map[string]bool{
+	"/v2": true, "/v3": true, "/v2/pipeline": true, "/v3/pipeline": true,
+	"/v2/cursor": true, "/v3/cursor": true, "/query": true,
+}
+
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if rootPaths[r.URL.Path] {
+		r = r.Clone(r.Context())
+		r.URL.Path, r.URL.RawPath = "/"+g.opts.DBName+r.URL.Path, ""
+	}
 	switch {
 	case r.URL.Path == "/_explorer":
 		http.Redirect(w, r, explorerPrefix, http.StatusMovedPermanently)

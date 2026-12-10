@@ -11,12 +11,15 @@
 # Behind a TLS-intercepting proxy, pass its CA:  --secret id=extra_ca,src=<ca.pem>
 # Docker Hub rate limits: --build-arg GO_IMAGE=mirror.gcr.io/library/golang:1.26
 #   --build-arg NODE_IMAGE=mirror.gcr.io/library/node:22
+# Multi-arch (what CI publishes to ghcr.io/nquandt/sqliteless): the build stages
+# run on the build machine and cross-compile, so arm64 needs no emulation:
+#   docker buildx build --platform linux/amd64,linux/arm64 -f image/Dockerfile .
 ARG BASE=gcr.io/distroless/static-debian12
 ARG GO_IMAGE=golang:1.26
 ARG NODE_IMAGE=node:22
 
 # The database explorer: a static web app embedded into the warden binary.
-FROM ${NODE_IMAGE} AS explorer
+FROM --platform=$BUILDPLATFORM ${NODE_IMAGE} AS explorer
 WORKDIR /src/explorer
 COPY explorer/package.json explorer/package-lock.json ./
 RUN --mount=type=secret,id=extra_ca,required=false \
@@ -25,7 +28,8 @@ RUN --mount=type=secret,id=extra_ca,required=false \
 COPY explorer/ ./
 RUN mkdir -p ../warden/explorer && npm run build
 
-FROM ${GO_IMAGE} AS build
+FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
+ARG TARGETOS=linux TARGETARCH
 ENV CGO_ENABLED=0 GOFLAGS=-trimpath
 WORKDIR /src/warden
 COPY warden/go.mod warden/go.sum ./
@@ -35,10 +39,12 @@ RUN --mount=type=secret,id=extra_ca,required=false \
 COPY warden/ ./
 COPY --from=explorer /src/warden/explorer/dist/ ./explorer/dist/
 # quicSQL is pinned as a Go tool in warden/go.mod (checksums in go.sum).
-RUN go build -ldflags="-s -w" -o /out/warden ./cmd/warden && \
-    go build -ldflags="-s -w" -o /out/quicsql quicsql.net/cmd/quicsql
+RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /out/warden ./cmd/warden && \
+    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /out/quicsql quicsql.net/cmd/quicsql
 
 FROM ${BASE}
+LABEL org.opencontainers.image.source=https://github.com/nquandt/sqliteless \
+      org.opencontainers.image.description="Scale-to-zero SQLite: quicSQL + warden (Litestream to Azure Blob)"
 COPY --from=build /out/quicsql /out/warden /usr/local/bin/
 WORKDIR /data
 EXPOSE 7775 7790

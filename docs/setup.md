@@ -100,7 +100,8 @@ What happens:
 
 1. The resource group and a Basic container registry are created if missing.
 2. `az acr build` builds `image/Dockerfile` in the registry (no local Docker
-   needed).
+   needed). To skip both, use the published image:
+   `IMAGE=ghcr.io/nquandt/sqliteless:latest` (no registry, no $5/month).
 3. A 64-character token is generated (or `SQLITELESS_TOKEN` is used).
 4. `main.bicep` deploys a storage account (shared keys off), a managed
    identity with Blob and registry access, a Log Analytics workspace, a

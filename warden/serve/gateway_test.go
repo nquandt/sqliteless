@@ -188,3 +188,17 @@ func TestLimitsConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestGatewayRootPaths(t *testing.T) {
+	var got string
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { got = r.URL.Path }))
+	defer up.Close()
+	u, _ := url.Parse(up.URL)
+	g := NewGateway(context.Background(), Options{DBName: "todo", Open: true}, u, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	for in, want := range map[string]string{"/v2/pipeline": "/todo/v2/pipeline", "/v3": "/todo/v3", "/query": "/todo/query", "/todo/query": "/todo/query"} {
+		g.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("POST", in, nil))
+		if got != want {
+			t.Errorf("%s: upstream got %s, want %s", in, got, want)
+		}
+	}
+}

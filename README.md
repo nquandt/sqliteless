@@ -55,6 +55,39 @@ Rollouts, scale-to-zero and restarts hand over and lose no acknowledged
 writes. Only a hard crash (a node failure) can lose the last second of writes;
 [why 1 s, and what it costs](docs/setup.md#durability-the-upload-interval-and-what-it-costs).
 
+## Start here: let your agent set it up
+
+In your own project, paste this into Claude Code (or another coding agent):
+
+```text
+Add a SQLite database to this project with sqliteless: follow https://raw.githubusercontent.com/nquandt/sqliteless/main/skills/sqliteless/SKILL.md
+```
+
+It looks at your project, adds sqliteless to your `compose.yaml` (with a local
+Blob Storage, Azurite), starts it, wires your app to it with a client for your
+language, and checks that data survives a restart. Ask for Azure when you want
+it ("now deploy it to Azure"). You need Docker; Azure needs the `az` CLI.
+
+To keep the skill installed in Claude Code instead:
+
+```bash
+claude plugin install sqliteless --marketplace nquandt/sqliteless
+```
+
+or, inside Claude Code:
+
+```text
+/plugin install sqliteless --marketplace nquandt/sqliteless
+```
+
+(Older Claude Code: `/plugin marketplace add nquandt/sqliteless`, then
+`/plugin install sqliteless@sqliteless`.) Then just ask for it ("add
+sqliteless to this project"), or run `/sqliteless:sqliteless`. The skill is
+in [skills/sqliteless](skills/sqliteless/SKILL.md).
+
+Without an agent: [run it locally](#run-it-locally), then the
+[setup guide](docs/setup.md).
+
 ## What it's for
 
 A real database for things that are mostly idle: a proof of concept, a demo,

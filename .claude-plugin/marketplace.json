@@ -1,0 +1,14 @@
+{
+  "name": "sqliteless",
+  "owner": {
+    "name": "nquandt"
+  },
+  "description": "sqliteless: scale-to-zero SQLite on Azure, with a skill that adds it to your project",
+  "plugins": [
+    {
+      "name": "sqliteless",
+      "source": "./",
+      "description": "Add scale-to-zero SQLite (sqliteless) to your project: local with Docker, then Azure"
+    }
+  ]
+}

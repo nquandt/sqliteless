@@ -1,0 +1,11 @@
+{
+  "name": "sqliteless",
+  "version": "0.1.0",
+  "description": "Add scale-to-zero SQLite (sqliteless) to your project: local with Docker, then Azure",
+  "homepage": "https://github.com/nquandt/sqliteless",
+  "repository": "https://github.com/nquandt/sqliteless",
+  "author": {
+    "name": "nquandt",
+    "url": "https://github.com/nquandt"
+  }
+}

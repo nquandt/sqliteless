@@ -1,0 +1,40 @@
+# sqliteless for local development: add these services and volumes to the
+# project's compose file (or use this as compose.yaml). Replace "todo" with the
+# database name: SQLITELESS_DB, WARDEN_DB, WARDEN_PREFIX, and the comment.
+#
+#   docker compose up -d sqlite      start (the database survives restarts)
+#   docker compose down              stop (keeps the data)
+#   docker compose down -v           stop and delete the local data
+#
+# From the host:               http://localhost:7775/todo/
+# From another service here:   http://sqlite:7775/todo/
+services:
+  # Local Blob Storage, where sqliteless keeps the database between restarts.
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite
+    command: azurite-blob --blobHost 0.0.0.0 --location /data --skipApiVersionCheck --loose
+    volumes: [azurite:/data]
+
+  # sqliteless: SQLite over HTTP at http://localhost:7775/todo/,
+  # explorer at http://localhost:7775/_explorer/
+  sqlite:
+    image: ghcr.io/nquandt/sqliteless:latest
+    environment:
+      SQLITELESS_DB: todo
+      WARDEN_DB: /data/todo.db
+      WARDEN_PREFIX: db/local/todo
+      SQLITELESS_OPEN: "true"        # no auth locally
+      SQLITELESS_EXPLORER: "true"
+      # Azurite's public development account (local only)
+      AZURE_STORAGE_ACCOUNT: devstoreaccount1
+      AZURE_STORAGE_KEY: Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==
+      AZURE_BLOB_ENDPOINT: http://azurite:10000/devstoreaccount1
+    ports: ["7775:7775"]
+    volumes: [sqlite:/data]
+    depends_on: [azurite]
+    restart: on-failure
+    stop_grace_period: 60s
+
+volumes:
+  azurite: {}
+  sqlite: {}
