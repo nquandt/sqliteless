@@ -8,6 +8,7 @@ require (
 	github.com/benbjohnson/litestream v0.5.20
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/superfly/ltx v0.5.3
+	golang.org/x/sync v0.24.0
 	modernc.org/sqlite v1.53.0
 )
 
@@ -54,7 +55,6 @@ require (
 	golang.org/x/crypto v0.58.0 // indirect
 	golang.org/x/exp v0.0.0-20260813180055-c1d0aacb2297 // indirect
 	golang.org/x/net v0.62.0 // indirect
-	golang.org/x/sync v0.24.0 // indirect
 	golang.org/x/sys v0.49.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect

@@ -82,6 +82,7 @@ func main() {
 			SyncInterval: dur("WARDEN_SYNC_INTERVAL", time.Second),
 			HealthAddr:   env("WARDEN_HEALTH_ADDR", ":7790"),
 			DrainWait:    dur("WARDEN_DRAIN_WAIT", 50*time.Second),
+			L0Retention:  dur("WARDEN_L0_RETENTION", time.Minute),
 			Log:          log,
 		}
 		if os.Args[1] == "sqlite-init" {

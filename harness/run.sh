@@ -4,6 +4,7 @@
 #   ./run.sh <sqlite|pg> coldstart <MB>   seed MB, stop A, time B's cold start
 #   ./run.sh <sqlite|pg> rollout          writes under load while B takes over from A
 #   ./run.sh <sqlite|pg> crash            SIGKILL A under load, B takes over
+#   ./run.sh <sqlite|pg> chain            A -> B (writes more) -> C; C must have everything
 #   ./run.sh <sqlite|pg> all              rollout, crash, coldstart 10/100/1000
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -114,12 +115,31 @@ scen_coldstart() { # MB
   cleanup
 }
 
+scen_chain() { # three generations: A seeds, B (restored) writes more, C must have all of it
+  export RUN="$TRACK-chain-$(date +%s)"
+  cleanup; replica_rm rc
+  up ra $PA >/dev/null || return 1
+  schema $PA; seed_chunk $PA 1 3000
+  replica_stop ra
+  up rb $PB >/dev/null || return 1
+  seed_chunk $PB 3001 6000
+  q $PB "INSERT INTO t VALUES (1, 'b')" >/dev/null
+  replica_stop rb
+  replica_logs ra; replica_logs rb; replica_rm ra
+  local c; c=$(up rc $PA) || return 1
+  local n; n=$(count $PA pad); local nt; nt=$(count $PA t)
+  replica_logs rc
+  record "{\"track\":\"$TRACK\",\"scenario\":\"chain\",\"pad_rows\":${n:-0},\"pad_want\":6000,\"t_rows\":${nt:-0},\"c\":$c}"
+  cleanup; replica_rm rc
+}
+
 case "$SCEN" in
   rollout) scen_rollout ;;
   crash) scen_crash ;;
   coldstart) scen_coldstart "$ARG" ;;
+  chain) scen_chain ;;
   all)
-    scen_rollout; scen_crash
+    scen_rollout; scen_crash; scen_chain
     for mb in 10 100 1000; do scen_coldstart $mb; done ;;
   *) echo "unknown scenario $SCEN" >&2; exit 2 ;;
 esac

@@ -49,6 +49,7 @@ type Config struct {
 	SyncInterval time.Duration
 	HealthAddr   string        // :7790
 	DrainWait    time.Duration // how long to hold the gate for the app to exit
+	L0Retention  time.Duration // how long L0 files outlive their compaction into L1 (local disk)
 	Log          *slog.Logger
 }
 
@@ -119,13 +120,19 @@ func Init(ctx context.Context, c Config) error {
 	if err := rc.Init(ctx); err != nil {
 		return fmt.Errorf("replica client: %w", err)
 	}
-	db := litestream.NewDB(c.DBPath)
-	db.Replica = litestream.NewReplicaWithClient(db, rc)
-	opt := litestream.NewRestoreOptions()
-	opt.OutputPath = c.DBPath
-	opt.Parallelism = 8
 	restoreStart := time.Now()
-	txid, err := db.Replica.RestoreWithTXID(ctx, opt)
+	restoreHow := "parallel"
+	txid, err := fastRestore(ctx, rc, c.DBPath, 8, c.Log)
+	if err != nil && !errors.Is(err, litestream.ErrTxNotAvailable) && !errors.Is(err, litestream.ErrNoSnapshots) {
+		c.Log.Warn("parallel restore failed; using litestream's restore", "err", err)
+		restoreHow = "litestream"
+		db := litestream.NewDB(c.DBPath)
+		db.Replica = litestream.NewReplicaWithClient(db, rc)
+		opt := litestream.NewRestoreOptions()
+		opt.OutputPath = c.DBPath
+		opt.Parallelism = 8
+		txid, err = db.Replica.RestoreWithTXID(ctx, opt)
+	}
 	restored := true
 	switch {
 	case err == nil:
@@ -162,24 +169,39 @@ func Init(ctx context.Context, c Config) error {
 	// Litestream starts with no local state, decides the file is "behind the
 	// replica", resets its position to the replica's, and skips any WAL
 	// frames the app wrote in between: acknowledged writes are lost.
+	//
+	// Seeding (see seedLitestream) costs one small download. The fallback
+	// lets Litestream snapshot the whole file, which it then uploads again.
 	primeStart := time.Now()
-	pdb := c.newDB()
-	pdb.MonitorInterval = 0
-	pdb.Replica.MonitorEnabled = false
-	pstore := litestream.NewStore([]*litestream.DB{pdb}, litestream.DefaultCompactionLevels)
-	pstore.CompactionMonitorEnabled = false
-	pstore.L0RetentionCheckInterval = 0
-	if err := pstore.Open(ctx); err != nil {
-		return fmt.Errorf("prime litestream: %w", err)
+	prime := "seeded"
+	var seedErr error
+	if restored {
+		seedErr = seedLitestream(ctx, c, rc, txid)
+	} else {
+		seedErr = errors.New("nothing restored")
 	}
-	if err := pdb.SyncAndWait(ctx); err != nil {
-		return fmt.Errorf("prime litestream sync: %w", err)
+	if seedErr != nil {
+		prime = "snapshot"
+		if restored {
+			c.Log.Warn("cannot seed litestream; falling back to a snapshot", "err", seedErr)
+		}
+		pdb := c.newDB()
+		pdb.MonitorInterval = 0
+		pdb.Replica.MonitorEnabled = false
+		pstore := litestream.NewStore([]*litestream.DB{pdb}, litestream.DefaultCompactionLevels)
+		pstore.CompactionMonitorEnabled = false
+		pstore.L0RetentionCheckInterval = 0
+		if err := pstore.Open(ctx); err != nil {
+			return fmt.Errorf("prime litestream: %w", err)
+		}
+		if err := pdb.SyncAndWait(ctx); err != nil {
+			return fmt.Errorf("prime litestream sync: %w", err)
+		}
+		if err := pstore.Close(ctx); err != nil {
+			return fmt.Errorf("prime litestream close: %w", err)
+		}
 	}
-	ppos, _ := pdb.Pos()
-	if err := pstore.Close(ctx); err != nil {
-		return fmt.Errorf("prime litestream close: %w", err)
-	}
-	c.Log.Info("litestream primed", "txid", ppos.TXID.String(), "ms", time.Since(primeStart).Milliseconds())
+	c.Log.Info("litestream primed", "how", prime, "ms", time.Since(primeStart).Milliseconds())
 
 	if err := os.WriteFile(c.leaseIDPath(), []byte(held.ID), 0o600); err != nil {
 		return err
@@ -190,7 +212,7 @@ func Init(ctx context.Context, c Config) error {
 	}
 	c.Log.Info("init done",
 		"restored", restored, "txid", txid.String(), "bytes", size,
-		"lease_wait_ms", leaseAt.Milliseconds(), "restore_ms", restoreTook.Milliseconds(),
+		"lease_wait_ms", leaseAt.Milliseconds(), "restore_ms", restoreTook.Milliseconds(), "restore", restoreHow,
 		"total_ms", time.Since(start).Milliseconds(), "handoff", ho)
 	return nil
 }
@@ -346,6 +368,10 @@ func Run(ctx context.Context, c Config) error {
 
 	db := c.newDB()
 	store := litestream.NewStore([]*litestream.DB{db}, litestream.DefaultCompactionLevels)
+	if c.L0Retention > 0 {
+		// NewStore copies it into the DB; set both.
+		store.L0Retention, db.L0Retention = c.L0Retention, c.L0Retention
+	}
 	if err := store.Open(ctx); err != nil {
 		return fmt.Errorf("open litestream: %w", err)
 	}
