@@ -27,7 +27,7 @@ type Options struct {
 	Listen     string // 0.0.0.0:7775
 	Token      string // read-write bearer token ("app")
 	ReadToken  string // optional read-only bearer token ("reader")
-	Open       bool   // allow starting with no token (no auth): local development only
+	Open       bool   // allow starting with no token (no auth): local development, or behind Easy Auth
 	ConfigFile string // a full quicSQL config to use instead of generating one
 }
 

@@ -1,5 +1,8 @@
 # Deploying sqliteless to Azure Container Apps
 
+Reference for the template and script. For a walkthrough start with
+[docs/setup.md](../../docs/setup.md); for the reasoning, [docs/why.md](../../docs/why.md).
+
 `main.bicep` creates, in one resource group:
 
 | Resource | Notes |
@@ -9,6 +12,7 @@
 | Log Analytics workspace | Container Apps environment logs |
 | Container Apps environment `cae-<name>` | Consumption plan |
 | Container App `ca-<name>` | init `restore` + main `sqlite` + sidecar `warden`, EmptyDir `/data`, external HTTPS ingress, min 0 / max 1 replica |
+| Auth config (Easy Auth) | on with `auth=entra`, off with `auth=token` |
 
 ## Deploy
 
@@ -24,7 +28,32 @@ deploys, and prints the database URL and the token. Store the token; it is
 only kept as a Container App secret.
 
 Options: `NAME`, `ACR_NAME`, `TAG`, `SIZE` (`small` | `medium` | `large`),
-`MIN_REPLICAS` (`0` or `1`).
+`MIN_REPLICAS` (`0` or `1`), `AUTH` (`token` | `entra`), and for Entra
+`CALLERS` and `ENTRA_CLIENT_ID` (see [Auth](#auth)).
+
+## Template parameters
+
+| Parameter | Default | |
+| --- | --- | --- |
+| `image` | (required) | image reference, built from `image/Dockerfile` |
+| `name` | `sqliteless` | resource prefix and Blob folder `db/<name>/<databaseName>` |
+| `acrName` | `''` | registry in the same resource group to pull from with the identity |
+| `auth` | `token` | `token` or `entra` |
+| `appToken` | `''` | `auth=token`: read-write token, 16+ characters (required in that mode) |
+| `readToken` | `''` | `auth=token`: optional read-only token |
+| `entraClientId` | `''` | `auth=entra`: app registration representing the database API |
+| `entraAllowedClientIds` | `[]` | `auth=entra`: caller client IDs; empty admits nobody |
+| `entraTenantId` | current tenant | `auth=entra`: token issuer tenant |
+| `databaseName` | `app` | URL path and file name |
+| `size` | `small` | see below |
+| `minReplicas` | `0` | `1` keeps a replica warm |
+| `concurrentRequests` | `100` | HTTP scale rule threshold |
+| `storageSku` | `Standard_LRS` | ZRS/GRS variants allowed |
+| `storageAccountName` | generated | globally unique |
+| `logRetentionDays` | `30` | Log Analytics retention |
+
+Outputs: `url` (ends in `/<databaseName>/`), `storageAccount`, `containerApp`,
+`tokenScope` (Entra mode).
 
 Or deploy the template directly with an image you already have:
 
@@ -80,12 +109,32 @@ about 1 GB on `small`, a few GB on `large`.
 - **Crash.** If a replica dies without a hand-over, the next one waits for
   the lease to expire (15 s) and restores from the last sync (about 1 s old).
 
-## Tokens
+## Auth
 
-`appToken` is read-write (DDL included); `readToken` is optional and
-read-only. To rotate, re-deploy with a new `SQLITELESS_TOKEN`: the new
-revision takes over and the old token stops working at the hand-over, so
-update clients at the same time (or expect a short burst of 401s).
+**`auth=token`** (default). quicSQL checks static bearer tokens: `appToken`
+(principal `app`, read-write including DDL) and optional `readToken`
+(principal `reader`, read-only; writes get `403`). Only their SHA-256 hashes
+are written to the server config. To rotate, redeploy with a new
+`SQLITELESS_TOKEN`; the old token stops working when the new revision takes
+over, so update callers at the same time.
+
+**`auth=entra`**. Container Apps built-in authentication (Easy Auth) sits in
+front of the container and quicSQL runs without its own auth
+(`SQLITELESS_OPEN=true`). Easy Auth returns `401` unless the request carries
+an Entra access token that
+
+- is issued by `entraTenantId` (v2 issuer `https://login.microsoftonline.com/<tenant>/v2.0`),
+- has audience `entraClientId` or `api://<entraClientId>`,
+- comes from a client application in `entraAllowedClientIds`.
+
+`deploy.sh` with `AUTH=entra` creates the app registration (if
+`ENTRA_CLIENT_ID` is unset), sets its identifier URI to
+`api://<client id>`, switches it to v2 tokens, and creates its service
+principal. Callers request `api://<client id>/.default` with their managed
+identity. Health probes reach the containers directly and need no token.
+
+Not covered by Easy Auth: read-only callers (every allowed caller can write),
+and local runs (compose stays open or token).
 
 ## Cost
 
@@ -99,7 +148,14 @@ writes. Check the current prices for your region in the Azure pricing pages.
 
 ## Backups
 
-Litestream keeps the change history (LTX files) under `db/<name>/<db>/` in
-the storage account, and compacts it in the background. There is no
-download command yet. Turn on blob soft delete or versioning on the storage
-account if you want protection against deleting the container itself.
+Litestream keeps the database and its recent change history (LTX files)
+under `db/<name>/<databaseName>/` in the storage account. For a standalone
+copy, `GET <url>backup` returns a consistent SQLite file (the read-only token
+is enough; the server needs temporary disk about the database's size):
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" "${URL}backup" -o app.db
+```
+
+Turn on blob soft delete or versioning on the storage account if you want
+protection against deleting the container itself.

@@ -26,14 +26,30 @@ param image string
 @description('Azure Container Registry in this resource group to pull the image from with the managed identity. Empty for a public image.')
 param acrName string = ''
 
-@description('Bearer token for read-write access (principal "app"). At least 16 characters.')
-@secure()
-@minLength(16)
-param appToken string
+@description('''Who may connect.
+token: quicSQL's built-in bearer tokens (appToken, readToken). Works from anywhere.
+entra: Container Apps built-in authentication (Easy Auth) validates Microsoft Entra
+tokens in front of quicSQL; no shared secret. Callers are the managed identities or
+app registrations listed in entraAllowedClientIds; all of them get read-write.''')
+@allowed(['token', 'entra'])
+param auth string = 'token'
 
-@description('Optional bearer token for read-only access (principal "reader").')
+@description('auth=token: bearer token for read-write access (principal "app"), at least 16 characters.')
+@secure()
+param appToken string = ''
+
+@description('auth=token: optional bearer token for read-only access (principal "reader").')
 @secure()
 param readToken string = ''
+
+@description('auth=entra: application (client) ID of the app registration that represents this database API.')
+param entraClientId string = ''
+
+@description('auth=entra: client IDs of the managed identities / apps allowed to connect. Empty lets nobody in.')
+param entraAllowedClientIds array = []
+
+@description('auth=entra: Entra tenant that issues the tokens.')
+param entraTenantId string = tenant().tenantId
 
 @description('Database name: the URL path (https://<app>/<databaseName>/) and the file name.')
 param databaseName string = 'app'
@@ -166,14 +182,18 @@ var storageEnv = [
   { name: 'WARDEN_DRAIN_WAIT', value: '45s' }
 ]
 
-var tokenSecrets = concat(
+var useTokens = auth == 'token'
+var tokenSecrets = !useTokens ? [] : concat(
   [{ name: 'app-token', value: appToken }],
   empty(readToken) ? [] : [{ name: 'read-token', value: readToken }]
 )
-var tokenEnv = concat(
-  [{ name: 'SQLITELESS_TOKEN', secretRef: 'app-token' }],
-  empty(readToken) ? [] : [{ name: 'SQLITELESS_READ_TOKEN', secretRef: 'read-token' }]
-)
+var tokenEnv = !useTokens
+  // Easy Auth rejects unauthenticated requests before they reach quicSQL.
+  ? [{ name: 'SQLITELESS_OPEN', value: 'true' }]
+  : concat(
+      [{ name: 'SQLITELESS_TOKEN', secretRef: 'app-token' }],
+      empty(readToken) ? [] : [{ name: 'SQLITELESS_READ_TOKEN', secretRef: 'read-token' }]
+    )
 
 var dataMount = [{ volumeName: 'data', mountPath: '/data' }]
 
@@ -276,7 +296,39 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
   }
 }
 
+// Built-in authentication (Easy Auth): validates Entra access tokens issued
+// for entraClientId and lets through only the listed caller applications.
+// Always deployed, and disabled for auth=token, so switching back from entra
+// turns it off instead of leaving the old config in place. Probes go straight
+// to the containers and are not affected.
+resource easyAuth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = {
+  parent: app
+  name: 'current'
+  properties: {
+    platform: { enabled: !useTokens }
+    globalValidation: { unauthenticatedClientAction: 'Return401' }
+    identityProviders: useTokens ? {} : {
+      azureActiveDirectory: {
+        enabled: true
+        registration: {
+          clientId: entraClientId
+          openIdIssuer: '${az.environment().authentication.loginEndpoint}${entraTenantId}/v2.0'
+        }
+        validation: {
+          allowedAudiences: [entraClientId, 'api://${entraClientId}']
+          defaultAuthorizationPolicy: {
+            // Fail closed: an empty list would otherwise admit any app in the tenant.
+            allowedApplications: empty(entraAllowedClientIds) ? ['00000000-0000-0000-0000-000000000000'] : entraAllowedClientIds
+          }
+        }
+      }
+    }
+  }
+}
+
 @description('Base URL for clients: libSQL (https) and the JSON API (<url>query).')
 output url string = 'https://${app.properties.configuration.ingress.fqdn}/${databaseName}/'
 output storageAccount string = storage.name
 output containerApp string = app.name
+@description('auth=entra: the scope callers request a token for.')
+output tokenScope string = useTokens ? '' : 'api://${entraClientId}/.default'

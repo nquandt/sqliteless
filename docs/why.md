@@ -1,0 +1,170 @@
+# Why sqliteless is built this way
+
+The goal: the cheapest way to have "a SQL database" on Azure for workloads
+that are idle most of the time, and the same thing on a laptop. Each section
+says what we chose, why, and what we gave up. The research and measurements
+behind it are in [research/](research/).
+
+## The idea: state in Blob, compute on demand
+
+Same pattern as storing OCI images in Blob Storage: Blob is the cheapest
+durable storage Azure has, and it costs nothing when nobody reads it. If the
+database lives in Blob and a container only exists while requests arrive, an
+idle database costs roughly its storage.
+
+What that rules out:
+
+- **Azure SQL Database "free" / serverless.** The free offer is a monthly
+  allowance of vCore-seconds; the database still has to be running to use it,
+  and it pauses or bills once the allowance is used. It is not a scale-to-zero
+  database you can leave alone.
+- **Managed Postgres/MySQL.** Always-on compute, billed by the hour.
+- **SQLite on Azure Files.** SMB does not give SQLite the byte-range locking it
+  needs (corruption risk); NFS needs a VNet and a premium share with a
+  minimum size, which is a fixed monthly cost. See
+  [research/01-options.md](research/01-options.md).
+
+## Why SQLite
+
+- A database is one file: restoring it is a download, not a server recovery.
+- No server process to start before it can answer; cold start is restore
+  time.
+- Runs in-process for tests and agents (`file:` URLs), so "local" can be
+  even simpler than the cloud setup.
+- Mature replication to Blob already exists (Litestream).
+
+We also built and measured a Postgres version (Postgres 17 + WAL-G, same
+lease design, [research/06-postgres-track.md](research/06-postgres-track.md)).
+It works and survives rollouts, but loses more on a crash (WAL is shipped per
+segment: 40-220 rows in our test against 2-3 for SQLite), uses a bigger image
+and more disk, and needs more care on shutdown. It stays in the repository as
+research. Turso's rewrite of SQLite (concurrent writes) was beta when we
+decided, and has no self-hosted server we could rely on.
+
+## Why Container Apps (Consumption)
+
+| Need | Container Apps Consumption |
+| --- | --- |
+| Scale to zero on HTTP, wake on request | yes, built in |
+| Free monthly grant | 180,000 vCPU-s, 360,000 GiB-s, 2M requests |
+| Any container (our Go binary + quicSQL) | yes |
+| Init containers and sidecars | yes, so restore and replication are separate roles |
+| Local disk for the database | ephemeral EmptyDir, scales with vCPU |
+| Built-in TLS, ingress, auth (Easy Auth) | yes |
+
+Functions Flex Consumption can't run our container and only mounts SMB.
+Container Instances don't start on a request. App Service doesn't scale to
+zero.
+
+## Why one writer, enforced by a blob lease
+
+SQLite allows one writer. In the cloud the danger is two replicas writing at
+once: during a rollout (old and new revision overlap), after a crash, or if
+something scales out. Two writers both uploading to the same Litestream
+location corrupts the history.
+
+So every database has a lease blob. Only the lease holder writes and
+replicates. `maxReplicas` is 1, but the lease, not the setting, is what makes
+two writers impossible:
+
+- **Rollout:** the new replica's init container breaks the lease. The old one
+  sees that, stops taking writes, uploads what it has, records where it
+  stopped (`lease.handoff.json`), and releases. The new one restores to
+  exactly that point. Measured: 0 acknowledged writes lost.
+- **Crash:** the lease expires after 15 s; the next replica restores from the
+  last upload (about a second old).
+- **A replica that lost the lease** (network blip, zombie) stops writing on
+  its next renewal check (every 2 s).
+
+## Why a sidecar, and why the "gate"
+
+Container Apps sends SIGTERM to every container of a replica at the same
+time. If the database server just exits, writes acknowledged in its last
+moments may never reach Blob. The sidecar (`warden sqlite-run`) owns the
+shutdown instead:
+
+- It holds a SQLite write transaction (the "gate") to block writes while it
+  fences, syncs and hands over. Because SQLite itself enforces it, this works
+  without changing the server.
+- The gate is released only when no other process still has the database
+  open, so the server can't commit after the hand-over point.
+- `terminationGracePeriodSeconds: 60` and `WARDEN_DRAIN_WAIT: 45s` give it
+  time.
+
+Keeping durability in a separate process means the server (quicSQL) is
+replaceable, and the same `warden` can sit beside any SQLite server.
+
+## Why restore is custom
+
+Litestream's own restore wrote the database twice (2x disk) and took 37 s at
+1 GB on our harness. `warden sqlite-init` reads the same Litestream files but
+decodes them in parallel and writes each page once, then seeds Litestream's
+local state so it continues from that point instead of taking a fresh
+snapshot. Result: 3.5-4.7 s at 1 GB with 1x disk
+([research/07-harness-results.md](research/07-harness-results.md)).
+
+## Why quicSQL and Hrana over HTTP
+
+- **Hrana** is libSQL's remote protocol. Clients already exist
+  (`@libsql/client` for JS/TS, Go, Rust, Python; Drizzle, Kysely and Prisma
+  adapters), so apps use a normal SQLite client and only the URL changes
+  between `file:` locally, `http://localhost` with compose and `https://` in
+  Azure.
+- It runs over **HTTP**, which Container Apps ingress can scale to zero on.
+  TCP protocols (Postgres wire) need a custom VNet for external TCP ingress,
+  and no scale-to-zero story.
+- **quicSQL** serves Hrana and a plain JSON API from one small Go binary, has
+  token auth with read-only/read-write grants, and a consistent `/backup`
+  endpoint. libSQL's own server (sqld) has its own storage layer whose backup
+  ("bottomless") targets S3, not Azure.
+
+## Why Easy Auth is optional, not the default
+
+quicSQL's auth is static bearer tokens; it can't validate Entra ID tokens.
+Container Apps built-in authentication (Easy Auth) can, in front of the
+container, so in `AUTH=entra` mode callers use their managed identity and
+there is no secret at all.
+
+It's not the default because:
+
+- only Azure identities (or Entra app registrations) can call; a laptop, CI
+  in another cloud or a quick `curl` need extra setup;
+- tokens expire hourly, so clients need a small fetch hook instead of a fixed
+  `authToken`;
+- every allowed caller is read-write; there is no read-only equivalent;
+- it can't be run locally, so local and cloud differ in auth (only).
+
+Tokens work everywhere with zero setup; Entra is better when every caller is
+in Azure. The deploy script does both.
+
+## Why managed identity for storage
+
+The storage account has shared-key access turned off. The app's
+user-assigned identity has Storage Blob Data Contributor on it, and the
+registry pull uses the same identity. No storage key exists to leak, and
+nothing needs rotating. Locally, Azurite's well-known development key is used
+instead.
+
+## What it costs
+
+Idle (scaled to zero): Blob storage for the database and its change history,
+a few blob operations, Log Analytics for whatever was logged, and the
+registry (ACR Basic is a fixed monthly fee; a public registry avoids it).
+Active: replica time, mostly inside the free grant for light use (a `small`
+replica gets about 66 hours a month free). While active, the sidecar renews
+the lease every 2 s and uploads changes about once a second when there are
+writes, which are small transaction costs.
+
+## Limits we accept
+
+- **One writer, one replica per database.** Throughput is one SQLite writer
+  at a time, shared by all app replicas over
+  HTTP.
+- **Crash loss up to about a second** of acknowledged writes. Rollouts and
+  scale-in lose nothing.
+- **Size up to a few GB**, bounded by the replica's ephemeral disk and the
+  cold start (restore time grows with size). Beyond that: split into several
+  databases, or move to a managed server.
+- **Cold start of seconds** after idle, plus the platform's container start.
+  `minReplicas: 1` trades that for an always-on replica.
+- **Crash recovery takes about 15 s** (lease expiry).

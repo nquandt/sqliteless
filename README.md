@@ -5,6 +5,10 @@ small container serves it over HTTP only while something is talking to it.
 One image runs the same way on a laptop (Docker Compose + Azurite) and in
 Azure Container Apps (Consumption plan + Blob).
 
+- **[Setup guide](docs/setup.md)**: local, Azure, auth, connecting apps, operations, troubleshooting
+- **[Why it is built this way](docs/why.md)**: the design decisions and the trade-offs
+- [Azure template reference](deploy/azure/README.md)
+
 ```
             HTTPS (Hrana / JSON)                 Blob Storage
  app(s) ───────────────────────▶ Container App ◀──────────────▶  db/<name>/app/
@@ -74,11 +78,28 @@ RESOURCE_GROUP=rg-sqliteless LOCATION=eastus ./deploy/azure/deploy.sh
 
 It builds the image in your registry, deploys `deploy/azure/main.bicep`
 (storage account, managed identity, Container Apps environment and app), and
-prints the URL and the token. See [deploy/azure/README.md](deploy/azure/README.md).
+prints the URL and the token. See [docs/setup.md](docs/setup.md).
+
+### Auth
+
+quicSQL has built-in auth, but only static bearer tokens. Pick one:
+
+- `AUTH=token` (default): a read-write token (and optionally a read-only
+  one). Works from anywhere.
+- `AUTH=entra`: Container Apps built-in authentication (Easy Auth) checks
+  Microsoft Entra tokens in front of the container, so Azure callers use their
+  managed identity and there is no secret to store or rotate.
+
+```bash
+AUTH=entra CALLERS=<caller managed identity client id> \
+  RESOURCE_GROUP=rg-sqliteless LOCATION=eastus ./deploy/azure/deploy.sh
+```
 
 ## Use it from code
 
 Same client code locally and in the cloud; only the URL and the token change.
+With `AUTH=entra`, see the managed-identity version in
+[docs/setup.md](docs/setup.md#5-connect-your-app).
 
 ```js
 import { createClient } from "@libsql/client";
@@ -120,7 +141,7 @@ Client notes:
 | `SQLITELESS_DB` | `app` | database name, the URL path |
 | `SQLITELESS_TOKEN` | | read-write token (16+ chars); required unless `SQLITELESS_OPEN=true` |
 | `SQLITELESS_READ_TOKEN` | | optional read-only token |
-| `SQLITELESS_OPEN` | | `true` serves without auth when no token is set (local only) |
+| `SQLITELESS_OPEN` | | `true` serves without its own auth when no token is set: local runs, or behind Easy Auth |
 | `SQLITELESS_LISTEN` | `0.0.0.0:7775` | listen address |
 | `SQLITELESS_QUICSQL_CONFIG` | | use your own quicSQL config file instead |
 
@@ -145,6 +166,7 @@ Client notes:
 - `image/Dockerfile`: the single image (distroless, warden + quicSQL, about 70 MB)
 - `compose.yaml`: the local stack
 - `deploy/azure/`: Bicep and the deploy script
+- `docs/setup.md`, `docs/why.md`: setup guide and design rationale
 - `harness/`: rollout, crash, chain and cold-start tests against Azurite
 - `docs/research/`: how we got here. The Postgres track (`warden pg-*`,
   `harness/images/pg`) is kept as research only; it is not part of the product.
