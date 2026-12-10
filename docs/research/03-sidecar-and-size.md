@@ -137,6 +137,16 @@ Ways to shrink it, in order of payoff:
   than 0.25 vCPU). Shorten the scale-down cooldown to compensate.
 - SQLite needs little RAM; size memory for the app plus page cache.
 
+**Azure Files as extra disk: not for the database.** WAL mode needs the
+`-shm` file to be memory-mapped by processes on the same host, and the gate
+needs real locks between app and sidecar. SMB breaks the locks (`nobrl` just
+turns them off, which would silently disable the gate), and every page read
+becomes a network round trip. NFS needs a VNet and a premium share (fixed
+cost). Azure Files could hold SQLite temp files (`SQLITE_TMPDIR`) or download
+scratch space, but those don't save enough to be worth it. Better ways to free
+disk: keep large binary values in Blob Storage with only a reference in SQLite,
+`VACUUM` on a schedule, and split big tenants into their own database files.
+
 If a few GB doesn't fit on the Consumption disk, the options are a dedicated
 workload profile (fixed cost, so not scale to zero), the lazy-VFS route, or
 partitioning the database.
