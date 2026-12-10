@@ -27,7 +27,8 @@ image with `az acr build`, generates a token if `SQLITELESS_TOKEN` is unset,
 deploys, and prints the database URL and the token. Store the token; it is
 only kept as a Container App secret.
 
-Options: `NAME`, `ACR_NAME`, `TAG`, `SIZE` (`xsmall` | `small` | `medium` | `large`), `MAX_DB_SIZE`,
+Options: `NAME`, `DATABASE_NAME`, `IMAGE` (a published image such as
+`ghcr.io/nquandt/sqliteless:latest`: no registry, no build), `ACR_NAME`, `TAG`, `SIZE` (`xsmall` | `small` | `medium` | `large`), `MAX_DB_SIZE`,
 `MIN_REPLICAS` (`0` or `1`), `AUTH` (`token` | `entra`), `EXPLORER`
 (`true`), and for Entra `WRITERS`, `READERS`, `ASSIGN_ME` and
 `ENTRA_CLIENT_ID` (see [Auth](#auth)).
