@@ -209,11 +209,19 @@ writes, which are small transaction costs.
 - **One writer, one replica per database.** Throughput is one SQLite writer
   at a time, shared by all app replicas over
   HTTP.
-- **Crash loss up to about a second** of acknowledged writes. Rollouts and
-  scale-in lose nothing.
+- **Crash loss up to about a second** of acknowledged writes, and only on a
+  crash that skips the handover (a node failure, a platform kill). Rollouts,
+  scale-in, and warden's own memory-pressure restarts lose nothing. The likely
+  crash at small sizes, running out of memory, is guarded against: quicSQL's
+  result, request and export caps and SQLite's heap limit are sized to the
+  container, and warden hands over and restarts before the limit if memory
+  still climbs. Upload more often to shrink the window, at a cost in Blob
+  writes ([setup: sizes and limits](setup.md#sizes-and-limits)).
 - **Size up to a few GB**, bounded by the replica's ephemeral disk and the
-  cold start (restore time grows with size). Beyond that: split into several
-  databases, or move to a managed server.
+  cold start (restore time grows with size). A cap per size (512 MiB at
+  `xsmall`) makes a full database fail writes with a clear error rather than
+  get the replica evicted, and warnings start at 80%. Beyond a few GB: split
+  into several databases, or move to a managed server.
 - **Cold start of seconds** after idle, plus the platform's container start.
   `minReplicas: 1` trades that for an always-on replica.
 - **Crash recovery takes about 15 s** (lease expiry).

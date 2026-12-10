@@ -34,6 +34,70 @@ type Options struct {
 	Entra          *Entra // validate Entra tokens and map app roles (replaces Token/ReadToken)
 	Explorer       fs.FS  // serve the database explorer at /_explorer/ (nil: off)
 	InternalListen string // quicSQL's loopback address behind the gateway (127.0.0.1:7776)
+
+	// MemoryLimit is the container's memory limit in bytes (0: unknown). With
+	// it, quicSQL's result, request and export caps and SQLite's heap limit are
+	// sized to the replica, so one large query can't get the container killed.
+	MemoryLimit int64
+	// MaxDBBytes caps the database file (PRAGMA max_page_count): past it, writes
+	// fail with "database or disk is full" instead of the replica running out
+	// of disk. 0: no cap.
+	MaxDBBytes int64
+	// StatusURL is warden's /status, relayed at /_sqliteless/status
+	// (default http://127.0.0.1:7790/status).
+	StatusURL string
+}
+
+// Limits are the quicSQL caps derived from MemoryLimit (zero: quicSQL defaults).
+type Limits struct {
+	MaxResultBytes  int64 // one result (raw values; JSON or Hrana encoding takes several times more)
+	MaxRequestBytes int64 // one request body
+	MaxExportBytes  int64 // /export builds the whole file in memory (/backup streams)
+	SQLiteHeap      int64 // PRAGMA hard_heap_limit: SQLite's own allocations
+	GoMemLimit      int64 // GOMEMLIMIT for quicSQL: the Go GC works harder near it
+}
+
+// LimitsFor sizes quicSQL's caps to a memory limit. At 512 MiB: results 16 MiB,
+// requests 16 MiB, export 64 MiB, SQLite heap 64 MiB, Go soft limit 230 MiB.
+// Measured: a 64 MiB result (quicSQL's default cap) took about 450 MB as JSON.
+func LimitsFor(mem int64) Limits {
+	if mem <= 0 {
+		return Limits{}
+	}
+	atLeast := func(n, min int64) int64 {
+		if n < min {
+			return min
+		}
+		return n
+	}
+	return Limits{
+		MaxResultBytes:  min(atLeast(mem/32, 4<<20), 64<<20),
+		MaxRequestBytes: min(atLeast(mem/32, 4<<20), 64<<20),
+		MaxExportBytes:  min(atLeast(mem/8, 16<<20), 1<<30),
+		SQLiteHeap:      atLeast(mem/8, 32<<20),
+		GoMemLimit:      mem * 45 / 100,
+	}
+}
+
+// pageSize reads the page size from a SQLite file's header (4096 if unknown).
+func pageSize(path string) int64 {
+	f, err := os.Open(path)
+	if err != nil {
+		return 4096
+	}
+	defer f.Close()
+	b := make([]byte, 2)
+	if _, err := f.ReadAt(b, 16); err != nil {
+		return 4096
+	}
+	n := int64(b[0])<<8 | int64(b[1])
+	switch {
+	case n == 1:
+		return 65536
+	case n >= 512 && n&(n-1) == 0:
+		return n
+	}
+	return 4096
 }
 
 func (o Options) internalListen() string {
@@ -86,12 +150,31 @@ func Config(o Options) (string, error) {
 	fmt.Fprintf(&b, "  - name: %s\n    backend: file\n    path: %s\n", o.DBName, q(o.DBPath))
 	// rw: never create an empty file; the init container restores it first.
 	b.WriteString("    mode: rw\n    pragmas_preset: recommended\n")
+	lim := LimitsFor(o.MemoryLimit)
+	var pragmas []string
+	if lim.SQLiteHeap > 0 {
+		pragmas = append(pragmas, fmt.Sprintf("hard_heap_limit: %d", lim.SQLiteHeap))
+	}
+	if o.MaxDBBytes > 0 {
+		pages := o.MaxDBBytes / pageSize(o.DBPath)
+		if pages < 1 {
+			pages = 1
+		}
+		pragmas = append(pragmas, fmt.Sprintf("max_page_count: %d", pages))
+	}
+	if len(pragmas) > 0 {
+		fmt.Fprintf(&b, "    pragmas: {%s}\n", strings.Join(pragmas, ", "))
+	}
 	b.WriteString("    pool: {max_open: 8, tx_lock: immediate, busy_timeout: 20s}\n")
 	if !o.Open {
 		b.WriteString("    grants:\n      - {principal: app, level: read-write}\n")
 		if o.ReadToken != "" {
 			b.WriteString("      - {principal: reader, level: read-only}\n")
 		}
+	}
+	if lim.MaxResultBytes > 0 {
+		fmt.Fprintf(&b, "limits:\n  max_result_bytes: %d\n  max_request_bytes: %d\n  max_export_bytes: %d\n",
+			lim.MaxResultBytes, lim.MaxRequestBytes, lim.MaxExportBytes)
 	}
 	return b.String(), nil
 }

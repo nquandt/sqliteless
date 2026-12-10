@@ -4,10 +4,12 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log/slog"
 	"net"
@@ -44,6 +46,7 @@ const (
 	explorerPrefix = "/_explorer/"
 	configPath     = "/_sqliteless/config"
 	whoamiPath     = "/_sqliteless/whoami"
+	statusPath     = "/_sqliteless/status"
 )
 
 // Entra configures token validation. Issuer and KeysURL default to the
@@ -140,6 +143,14 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if g.verifier == nil { // token or open mode: quicSQL decides
+		if r.URL.Path == statusPath {
+			if !g.opts.Open && !g.tokenOK(r) {
+				writeJSONErr(w, http.StatusUnauthorized, "a database token is needed")
+				return
+			}
+			g.serveStatus(w, r)
+			return
+		}
 		if r.URL.Path == whoamiPath {
 			writeJSON(w, http.StatusOK, map[string]any{"mode": g.mode()})
 			return
@@ -159,6 +170,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"mode": g.mode(), "principal": p})
 		return
 	}
+	if r.URL.Path == statusPath && (p.Level == "read-write" || p.Level == "read-only") {
+		g.serveStatus(w, r)
+		return
+	}
 	var internal string
 	switch p.Level {
 	case "read-write":
@@ -173,6 +188,42 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	r = r.Clone(r.Context())
 	r.Header.Set("Authorization", "Bearer "+internal)
 	g.upstream.ServeHTTP(w, r)
+}
+
+// tokenOK reports whether the request carries the read-write or read-only token.
+func (g *Gateway) tokenOK(r *http.Request) bool {
+	raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || raw == "" {
+		return false
+	}
+	for _, t := range []string{g.opts.Token, g.opts.ReadToken} {
+		if t != "" && subtle.ConstantTimeCompare([]byte(raw), []byte(t)) == 1 {
+			return true
+		}
+	}
+	return false
+}
+
+// serveStatus relays warden's /status (size, disk and memory against their
+// limits) from the health port.
+func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
+	u := g.opts.StatusURL
+	if u == "" {
+		u = "http://127.0.0.1:7790/status"
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		writeJSONErr(w, http.StatusServiceUnavailable, "status unavailable: "+err.Error())
+		return
+	}
+	defer res.Body.Close()
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(res.StatusCode)
+	_, _ = io.Copy(w, io.LimitReader(res.Body, 1<<20))
 }
 
 func (g *Gateway) authenticate(r *http.Request) (*Principal, error) {
@@ -316,10 +367,14 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 
 	cmd := exec.Command("quicsql", "--config", path)
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if lim := LimitsFor(o.MemoryLimit); lim.GoMemLimit > 0 && os.Getenv("GOMEMLIMIT") == "" {
+		cmd.Env = append(os.Environ(), fmt.Sprintf("GOMEMLIMIT=%d", lim.GoMemLimit))
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	log.Info("serving", "listen", public, "mode", g.mode(), "explorer", o.Explorer != nil, "quicsql", o.Listen)
+	log.Info("serving", "listen", public, "mode", g.mode(), "explorer", o.Explorer != nil, "quicsql", o.Listen,
+		"memory_limit", o.MemoryLimit, "max_db_bytes", o.MaxDBBytes)
 
 	exited := make(chan error, 1)
 	go func() { exited <- cmd.Wait() }()

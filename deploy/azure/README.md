@@ -27,7 +27,7 @@ image with `az acr build`, generates a token if `SQLITELESS_TOKEN` is unset,
 deploys, and prints the database URL and the token. Store the token; it is
 only kept as a Container App secret.
 
-Options: `NAME`, `ACR_NAME`, `TAG`, `SIZE` (`small` | `medium` | `large`),
+Options: `NAME`, `ACR_NAME`, `TAG`, `SIZE` (`xsmall` | `small` | `medium` | `large`), `MAX_DB_SIZE`,
 `MIN_REPLICAS` (`0` or `1`), `AUTH` (`token` | `entra`), `EXPLORER`
 (`true`), and for Entra `WRITERS`, `READERS`, `ASSIGN_ME` and
 `ENTRA_CLIENT_ID` (see [Auth](#auth)).
@@ -46,7 +46,8 @@ Options: `NAME`, `ACR_NAME`, `TAG`, `SIZE` (`small` | `medium` | `large`),
 | `entraClientId` | `''` | `auth=entra`: app registration representing the database API |
 | `entraTenantId` | current tenant | `auth=entra`: token issuer tenant |
 | `databaseName` | `app` | URL path and file name |
-| `size` | `small` | see below |
+| `size` | `xsmall` | see below |
+| `maxDatabaseSize` | the size's | database size cap, e.g. `2Gi` (see below) |
 | `minReplicas` | `0` | `1` keeps a replica warm |
 | `concurrentRequests` | `100` | HTTP scale rule threshold |
 | `storageSku` | `Standard_LRS` | ZRS/GRS variants allowed |
@@ -72,12 +73,12 @@ re-run the deploy (or restart the revision).
 
 ## Sizes and disk
 
-| `SIZE` | replica |
-| --- | --- |
-| xsmall (default) | 0.25 vCPU / 0.5 GiB |
-| small | 0.5 vCPU / 1 GiB |
-| medium | 1.0 / 2 GiB |
-| large | 2.0 / 4 GiB |
+| `SIZE` | replica | database cap (`maxDatabaseSize` default) |
+| --- | --- | --- |
+| xsmall (default) | 0.25 vCPU / 0.5 GiB | 512 MiB |
+| small | 0.5 vCPU / 1 GiB | 1 GiB |
+| medium | 1.0 / 2 GiB | 2 GiB |
+| large | 2.0 / 4 GiB | 4 GiB |
 
 The replica is one container. xsmall is the smallest Consumption size and
 handles a small team's app comfortably; cold starts by size are in
@@ -87,8 +88,11 @@ The database is restored to the replica's EmptyDir, which counts against the
 replica's ephemeral storage. The restore needs about 1× the database size
 (plus WAL). Microsoft documents the EmptyDir volume but not the exact
 per-size limit: community measurements put it at roughly 1, 2, 4 and 8 GiB as
-vCPU grows, and a replica that goes over is evicted. Leave headroom: under
-about 1 GB on `xsmall` and `small`, a few GB on `large`.
+vCPU grows, and a replica that goes over is evicted. The cap keeps the
+database to about half of that: past it, writes that add data fail with
+"database or disk is full" instead, and warden warns from 80% (logs,
+`/_sqliteless/status`, the explorer). See
+[Sizes and limits](../../docs/setup.md#sizes-and-limits).
 
 - https://learn.microsoft.com/azure/container-apps/storage-mounts
 - https://learn.microsoft.com/en-us/azure/container-apps/containers

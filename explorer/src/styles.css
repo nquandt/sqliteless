@@ -70,3 +70,7 @@ tr:hover td { background: var(--sel); }
 .structure h4 { margin: 14px 0 6px; } .structure .grid { flex: none; display: inline-block; max-width: 100%; }
 pre { background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 10px; white-space: pre-wrap; font-size: 12.5px; }
 @media (max-width: 700px) { .app { grid-template: "h" auto "a" auto "m" 1fr / 1fr; } aside { max-height: 30vh; } }
+.limits { padding: 8px 12px; border-bottom: 1px solid var(--line); font-size: 13px; }
+.limits p { margin: 2px 0; }
+.limits.warn { color: var(--warn); background: color-mix(in srgb, var(--warn) 10%, transparent); }
+.limits.critical { color: var(--err); background: color-mix(in srgb, var(--err) 10%, transparent); }

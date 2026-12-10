@@ -62,6 +62,11 @@ docs/research/07-harness-results.md for cold starts by size.''')
 @allowed(['xsmall', 'small', 'medium', 'large'])
 param size string = 'xsmall'
 
+@description('''Database size cap, e.g. 512Mi or 2Gi. Past it, writes that grow the database fail
+("database or disk is full") instead of the replica running out of disk; warnings
+start at 80%. Empty: the size's default (xsmall 512Mi, small 1Gi, medium 2Gi, large 4Gi).''')
+param maxDatabaseSize string = ''
+
 @description('0 scales to zero when idle (cold start = restore from Blob). 1 keeps one replica warm.')
 @allowed([0, 1])
 param minReplicas int = 0
@@ -79,14 +84,17 @@ param storageAccountName string = 'st${uniqueString(resourceGroup().id, name)}'
 
 param logRetentionDays int = 30
 
-// vCPU / memory of the one container (valid Consumption combinations).
+// vCPU / memory of the one container (valid Consumption combinations), and
+// the default database size cap: about half the size's ephemeral disk
+// (1, 2, 4, 8 GiB), leaving room for the WAL and recent changes.
 var sizes = {
-  xsmall: { cpu: json('0.25'), memory: '0.5Gi' }
-  small: { cpu: json('0.5'), memory: '1Gi' }
-  medium: { cpu: json('1.0'), memory: '2Gi' }
-  large: { cpu: json('2.0'), memory: '4Gi' }
+  xsmall: { cpu: json('0.25'), memory: '0.5Gi', maxDb: '512Mi' }
+  small: { cpu: json('0.5'), memory: '1Gi', maxDb: '1Gi' }
+  medium: { cpu: json('1.0'), memory: '2Gi', maxDb: '2Gi' }
+  large: { cpu: json('2.0'), memory: '4Gi', maxDb: '4Gi' }
 }
-var resources = sizes[size]
+var resources = { cpu: sizes[size].cpu, memory: sizes[size].memory }
+var maxDbSize = empty(maxDatabaseSize) ? sizes[size].maxDb : maxDatabaseSize
 
 var blobContainer = 'sqliteless'
 var dbPath = '/data/${databaseName}.db'
@@ -233,6 +241,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           env: concat(storageEnv, [
             { name: 'SQLITELESS_DB', value: databaseName }
             { name: 'SQLITELESS_EXPLORER', value: string(explorer) }
+            { name: 'SQLITELESS_MAX_DB_SIZE', value: maxDbSize }
           ], tokenEnv)
           resources: resources
           volumeMounts: dataMount

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ApiError, cell, ident, toCSV, tokenWasRejected, type Principal, type Result, Session } from "./api";
+import { ApiError, cell, ident, toCSV, tokenWasRejected, type LimitsStatus, type Principal, type Result, Session } from "./api";
 
 type SchemaItem = { type: "table" | "view"; name: string; sql: string };
 type Tab = { kind: "query"; id: string } | { kind: "table"; id: string; name: string; view: boolean };
@@ -61,6 +61,7 @@ function Explorer({ session }: { session: Session }) {
   const [schemaErr, setSchemaErr] = useState<string>();
   const [filter, setFilter] = useState("");
   const [me, setMe] = useState<Principal>();
+  const [limits, setLimits] = useState<LimitsStatus>();
   const [tabs, setTabs] = useState<Tab[]>([{ kind: "query", id: "q1" }]);
   const [active, setActive] = useState("q1");
   const db = session.config.database;
@@ -75,6 +76,10 @@ function Explorer({ session }: { session: Session }) {
   useEffect(() => {
     loadSchema();
     session.whoami().then((w) => setMe(w.principal), () => {});
+    const check = () => session.status().then(setLimits, () => {});
+    check();
+    const t = setInterval(check, 60_000);
+    return () => clearInterval(t);
   }, [session, loadSchema]);
 
   const open = (item: SchemaItem) => {
@@ -134,6 +139,11 @@ function Explorer({ session }: { session: Session }) {
         {!schema.length && !schemaErr && <p className="muted small">No tables yet. Create one in a query tab.</p>}
       </aside>
       <main>
+        {limits && limits.level !== "ok" && (
+          <div className={`limits ${limits.level}`} role="status">
+            {limits.messages?.map((m) => <p key={m}>{m}</p>)}
+          </div>
+        )}
         <nav className="tabs">
           {tabs.map((t, i) => (
             <span key={t.id} className={`tab ${t.id === active ? "on" : ""}`} onClick={() => setActive(t.id)}>

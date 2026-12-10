@@ -18,6 +18,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -26,6 +28,7 @@ import (
 	"github.com/nquandt/sqliteless/warden/pgtrack"
 	"github.com/nquandt/sqliteless/warden/serve"
 	"github.com/nquandt/sqliteless/warden/sqlitetrack"
+	"github.com/nquandt/sqliteless/warden/sysmem"
 )
 
 func env(k, def string) string {
@@ -73,6 +76,25 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	// Limits: the container's memory (cgroup, or SQLITELESS_MEMORY_LIMIT) and
+	// the database's size cap (SQLITELESS_MAX_DB_SIZE, e.g. 512Mi).
+	memLimit := sysmem.Limit()
+	if v := os.Getenv("SQLITELESS_MEMORY_LIMIT"); v != "" {
+		memLimit = mustSize("SQLITELESS_MEMORY_LIMIT", v)
+	}
+	maxDB := mustSize("SQLITELESS_MAX_DB_SIZE", os.Getenv("SQLITELESS_MAX_DB_SIZE"))
+	restartPct := 90.0
+	if v := os.Getenv("WARDEN_MEMORY_RESTART_PERCENT"); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			restartPct = f
+		}
+	}
+	// warden's own heap: the Go GC works harder as it nears this (quicSQL gets
+	// its own share, see serve.LimitsFor).
+	if memLimit > 0 && os.Getenv("GOMEMLIMIT") == "" {
+		debug.SetMemoryLimit(memLimit * 15 / 100)
+	}
+
 	sqliteConfig := func() sqlitetrack.Config {
 		return sqlitetrack.Config{
 			DBPath:       env("WARDEN_DB", "/data/app.db"),
@@ -90,6 +112,10 @@ func main() {
 			DrainWait:    dur("WARDEN_DRAIN_WAIT", 50*time.Second),
 			L0Retention:  dur("WARDEN_L0_RETENTION", time.Minute),
 			Log:          log,
+
+			MaxDBBytes:      maxDB,
+			MemoryLimit:     memLimit,
+			MemoryRestartAt: restartPct / 100,
 		}
 	}
 
@@ -97,6 +123,7 @@ func main() {
 	switch os.Args[1] {
 	case "serve":
 		o := serveOptions(log)
+		o.MemoryLimit, o.MaxDBBytes = memLimit, maxDB
 		if account == "" && conn == "" {
 			// Server only: the sidecar layout (or a local file with no Blob).
 			err = serve.Run(ctx, o, log)
@@ -235,6 +262,15 @@ func runAll(ctx context.Context, o serve.Options, c sqlitetrack.Config, log *slo
 		err = fmt.Errorf("server exited: %v", serveErr)
 	}
 	return err
+}
+
+func mustSize(name, v string) int64 {
+	n, err := sysmem.ParseSize(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warden: %s: %v\n", name, err)
+		os.Exit(2)
+	}
+	return n
 }
 
 func hostname() string {

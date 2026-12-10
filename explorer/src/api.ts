@@ -128,10 +128,22 @@ export class Session {
     return this.post("/_sqliteless/whoami") as Promise<{ mode: string; principal?: Principal }>;
   }
 
+  /** Size, disk and memory against the replica's limits (warden's /status). */
+  status(): Promise<LimitsStatus> {
+    return this.post("/_sqliteless/status") as Promise<LimitsStatus>;
+  }
+
   query(sql: string, args: unknown[] = []): Promise<Result> {
     return this.post(`/${this.config.database}/query`, { sql, args }) as Promise<Result>;
   }
 }
+
+export type LimitsStatus = {
+  level: "ok" | "warn" | "critical";
+  messages?: string[];
+  db_bytes: number;
+  max_db_bytes?: number;
+};
 
 export const ident = (name: string) => `"${name.replaceAll('"', '""')}"`;
 

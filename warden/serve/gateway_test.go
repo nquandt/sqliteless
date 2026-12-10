@@ -152,3 +152,39 @@ func TestGatewayPassThrough(t *testing.T) {
 		t.Errorf("explorer off: want 404, got %d", w.Code)
 	}
 }
+
+func TestGatewayStatus(t *testing.T) {
+	st := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"level":"warn"}`))
+	}))
+	defer st.Close()
+	up, _ := url.Parse("http://127.0.0.1:1")
+	g := NewGateway(context.Background(), Options{DBName: "app", Token: "0123456789abcdef-rw", ReadToken: "0123456789abcdef-ro", StatusURL: st.URL}, up,
+		slog.New(slog.NewTextHandler(io.Discard, nil)))
+	for _, c := range []struct {
+		auth string
+		want int
+	}{{"", 401}, {"Bearer wrong-token-0123456", 401}, {"Bearer 0123456789abcdef-ro", 200}, {"Bearer 0123456789abcdef-rw", 200}} {
+		r := httptest.NewRequest("GET", statusPath, nil)
+		if c.auth != "" {
+			r.Header.Set("Authorization", c.auth)
+		}
+		w := httptest.NewRecorder()
+		g.ServeHTTP(w, r)
+		if w.Code != c.want || (c.want == 200 && !strings.Contains(w.Body.String(), "warn")) {
+			t.Errorf("%q: %d %s", c.auth, w.Code, w.Body)
+		}
+	}
+}
+
+func TestLimitsConfig(t *testing.T) {
+	cfg, err := Config(Options{DBName: "app", DBPath: "/nonexistent/app.db", Open: true, Listen: "127.0.0.1:1", MemoryLimit: 512 << 20, MaxDBBytes: 512 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"max_result_bytes: 16777216", "max_export_bytes: 67108864", "hard_heap_limit: 67108864", "max_page_count: 131072"} {
+		if !strings.Contains(cfg, want) {
+			t.Errorf("config lacks %q:\n%s", want, cfg)
+		}
+	}
+}

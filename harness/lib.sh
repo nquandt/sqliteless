@@ -66,6 +66,7 @@ sqlite_q() { # HOSTPORT SQL
 # which restores, serves, replicates and hands over in one process.
 # LAYOUT=sidecar: init container + main (`serve`) + sidecar (`sqlite-run`).
 #
+# EXTRA_ENV adds docker flags to the single container, e.g. "-e SQLITELESS_MAX_DB_SIZE=64Mi".
 # Optional replica size, as docker flags, e.g. RES_MAIN="--cpus 0.25 --memory 512m".
 # RES_MAIN applies to the single container (or to init + main); RES_SIDE to
 # the sidecar.
@@ -76,7 +77,7 @@ sqlite_up() { # NAME HOSTPORT
   pod_up "$n" "$port" 7775
   # shellcheck disable=SC2046
   docker run -d --name "$n" --network "container:$n-pod" ${RES_MAIN:-} -v "vol-$n:/data" $(common_env "$n") \
-    -e WARDEN_PREFIX="db/$RUN/app" -e SQLITELESS_OPEN=true sqliteless-sqlite serve >/dev/null
+    -e WARDEN_PREFIX="db/$RUN/app" -e SQLITELESS_OPEN=true ${EXTRA_ENV:-} sqliteless-sqlite serve >/dev/null
   wait_until 600 docker_logs_has "$n" "init done" || { log "$n init failed"; docker logs "$n" 2>&1 | tail -5 >&2; return 1; }
   local t_init; t_init=$(now_ms)
   wait_until 60 sqlite_q "$port" "SELECT 1" || { log "$n never served"; return 1; }

@@ -54,10 +54,19 @@ Measured with the local harness (`harness/`, results in
 Rollout hand-over loses no acknowledged writes. A hard crash loses at most the
 last sync interval (about a second; 2-3 rows at 50 writes/s in the tests).
 
+## What it's for
+
+A real database for things that are mostly idle: a proof of concept, a demo,
+a side project, an internal tool, an agent's scratch space. Deploy it in a
+few minutes and leave it up: while nobody uses it, it scales to zero and costs
+cents a month (Blob storage), so a forgotten demo doesn't run up a bill the way
+an always-on database or container does.
+
 ## Good fit / not a fit
 
-- Good: side projects, internal tools, agents, per-tenant databases, anything
-  idle most of the day, databases up to a few GB.
+- Good: POCs and demos, side projects, internal tools, agents, per-tenant
+  databases, anything idle most of the day, databases up to a few GB (start at
+  `xsmall`, up to 512 MiB; see [sizes](docs/setup.md#sizes-and-limits)).
 - Not a fit: one database needing several writers or many GB, steady heavy
   traffic (an always-on database is cheaper then), or zero-loss-on-crash
   requirements. Past a few GB, split the data across databases or move to a
@@ -182,7 +191,10 @@ them:
 | `WARDEN_SYNC_INTERVAL` | `1s` | replication interval (worst-case crash loss) |
 | `WARDEN_DRAIN_WAIT` | `50s` | how long a stop waits for the hand-over |
 | `WARDEN_LEASE_TTL` / `WARDEN_LEASE_RENEW` | `15s` / `2s` | blob lease timing |
-| `WARDEN_HEALTH_ADDR` | `:7790` | `/health` (liveness), `/ready` (serving and writable) |
+| `WARDEN_HEALTH_ADDR` | `:7790` | `/health` (liveness), `/ready` (serving and writable), `/status` (size, disk, memory) |
+| `SQLITELESS_MAX_DB_SIZE` | | database size cap, e.g. `512Mi`: past it, writes that add data fail with "database or disk is full"; warnings from 80% (the Azure template sets it per size) |
+| `SQLITELESS_MEMORY_LIMIT` | the container's (cgroup) | sizes quicSQL's result, request and export caps and SQLite's heap limit |
+| `WARDEN_MEMORY_RESTART_PERCENT` | `90` | hand over and exit (the platform restarts the container) when memory stays above this share of the limit for 3 s; `0` turns it off |
 
 ## Repository
 

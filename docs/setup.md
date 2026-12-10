@@ -358,10 +358,66 @@ events, and hand-overs (`handed over … total_ms=…`).
 The old token stops working when the new revision takes over, so update
 callers at the same time.
 
-**Size.** The restored database lives on the replica's ephemeral disk. Keep it
-well under the size's limit (see the deploy README); pick `medium` or `large`
-beyond about 1 GB. Past a few GB, split into several databases (one
-deployment each, different `NAME`).
+### Sizes and limits
+
+Start at `xsmall` and move up a size when the warnings below tell you to
+(`SIZE=small ./deploy/azure/deploy.sh`, a normal rollout, nothing lost):
+
+| `SIZE` | vCPU / memory | Database cap (default) | Cold start, 100 MB | Good for |
+| --- | --- | --- | --- | --- |
+| `xsmall` | 0.25 / 0.5 GiB | 512 MiB | 3.3 s | POCs, demos, a small team's tool |
+| `small` | 0.5 / 1 GiB | 1 GiB | 1.8 s | databases near 1 GB, steadier writes |
+| `medium` | 1 / 2 GiB | 2 GiB | | a few GB |
+| `large` | 2 / 4 GiB | 4 GiB | | the top end; past it, split the data or move to a managed server |
+
+The database lives on the replica's ephemeral disk (about 1, 2, 4 and 8 GiB by
+size), and the cap keeps it to about half of that.
+
+**What protects the replica**
+
+- **Size cap** (`MAX_DB_SIZE`, default per size). Past it, writes that add data
+  fail with `database or disk is full`; reads, updates in place and deletes
+  still work. Without a cap, a full disk gets the replica evicted, and every
+  new replica would fail to restore.
+- **Memory caps.** quicSQL's limits are sized to the container: at `xsmall` a
+  single result is capped at 16 MiB of data (`"truncated": true` in the
+  response), a request body at 16 MiB, `/export` at 64 MiB (use `/backup`,
+  which streams), SQLite's own heap at 64 MiB. Page through big tables with
+  `limit`/`offset` (the explorer does).
+- **Memory watchdog.** If memory stays above 90% of the limit for 3 s, warden
+  hands over (every acknowledged write is kept) and exits; the platform
+  restarts the container, which restores and serves again. That replaces an
+  out-of-memory kill, which would lose up to a second of writes.
+
+**Warnings.** warden checks every 15 s and logs a `limits:` warning when the
+database passes 80% of its cap (critical at 95%), when free disk falls below
+the database's size, or when memory passes 70%. The same is at
+`GET /_sqliteless/status` (any token or role that can read the database), and
+the explorer shows it as a banner:
+
+```bash
+curl -s -H "Authorization: Bearer $TOKEN" "https://<app>/_sqliteless/status"
+```
+
+To be told without looking, add a Log Analytics alert on
+`Log_s has "limits:"`.
+
+**Crash loss and the upload interval.** A crash that skips the handover (a
+node failure, a platform kill) loses the writes since the last upload to Blob:
+up to about a second (`WARDEN_SYNC_INTERVAL`, default `1s`), usually none at
+light write rates because there is nothing queued. A shorter interval shrinks
+that window but costs Blob writes when writes are continuous, about one upload
+per interval:
+
+| `WARDEN_SYNC_INTERVAL` | Uploads per hour of steady writing | Per 198 h month of steady writing |
+| --- | --- | --- |
+| `1s` (default) | 3,600 | about $3.60 |
+| `250ms` | 14,400 | about $14 |
+| `100ms` | 36,000 | about $36 |
+
+(Blob write operations at $0.05 per 10,000. Idle time and occasional writes
+cost the same at any interval, since there is only an upload when something
+changed.)
 
 **Remove it.**
 
@@ -384,5 +440,8 @@ The app registration (Entra mode) is not in the resource group; delete it with
 | `403` on writes | using the read-only token | use the read-write token |
 | first request times out | cold start of a large database | raise the client timeout; `MIN_REPLICAS=1`; bigger `SIZE` |
 | replica restarts with storage-exceeded events | database too big for the size's ephemeral disk | larger `SIZE`, or split the database |
+| writes fail: `database or disk is full (13)` | the database reached its cap (`MAX_DB_SIZE`) | larger `SIZE` (its cap is bigger), a higher `MAX_DB_SIZE` within the disk, or delete data |
+| a result has `"truncated": true` | it passed the result cap (16 MiB of data at `xsmall`) | page with `limit`/`offset`, select fewer columns, or a larger `SIZE` |
+| container restarts, log says `memory near the limit: handed over` | memory stayed above 90% (big results at once) | page results; larger `SIZE` if it repeats |
 | new revision not ready for 15 s or more | old replica did not hand over (crashed) | it takes the lease after it expires (15 s); check the old replica's logs |
 | `sqlite` exits: `set SQLITELESS_TOKEN` | deployed with `auth=token` and no `appToken` | pass a token |

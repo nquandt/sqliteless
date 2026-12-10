@@ -21,6 +21,7 @@
 #                    (default: true when EXPLORER=true)
 #   EXPLORER         true: serve the database explorer at /_explorer/
 #   SIZE             xsmall | small | medium | large (default: xsmall)
+#   MAX_DB_SIZE      database size cap, e.g. 2Gi (default: the size's, 512Mi at xsmall)
 #   MIN_REPLICAS     0 (scale to zero, default) or 1
 #
 # Needs: az (logged in), git, openssl. AUTH=entra without ENTRA_CLIENT_ID also
@@ -32,6 +33,7 @@ cd "$(dirname "$0")/../.."
 : "${RESOURCE_GROUP:?set RESOURCE_GROUP}"
 NAME=${NAME:-sqliteless}
 SIZE=${SIZE:-xsmall}
+MAX_DB_SIZE=${MAX_DB_SIZE:-}
 MIN_REPLICAS=${MIN_REPLICAS:-0}
 AUTH=${AUTH:-token}
 EXPLORER=${EXPLORER:-false}
@@ -142,7 +144,7 @@ echo "deploying"
 URL=$(az deployment group create -g "$RESOURCE_GROUP" -n "sqliteless-$TAG" \
   -f deploy/azure/main.bicep \
   -p name="$NAME" image="$ACR_NAME.azurecr.io/sqliteless:$TAG" acrName="$ACR_NAME" \
-     size="$SIZE" minReplicas="$MIN_REPLICAS" "${AUTH_PARAMS[@]}" \
+     size="$SIZE" maxDatabaseSize="$MAX_DB_SIZE" minReplicas="$MIN_REPLICAS" "${AUTH_PARAMS[@]}" \
   --query properties.outputs.url.value -o tsv)
 
 if [ "$AUTH" = entra ]; then

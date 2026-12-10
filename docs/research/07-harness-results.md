@@ -207,3 +207,36 @@ in one container at 0.25 vCPU restored every row.
 databases and light write load; it's the template default. Use `small` or
 larger for databases near 1 GB (a cold start halves roughly with each size
 step) or sustained bulk writes.
+
+## Memory at xsmall, and guarding against OOM
+
+Sampled every second (cgroup `total_rss`, process RSS) at 0.25 vCPU /
+512 MiB:
+
+| Activity | Memory that can't be reclaimed |
+| --- | --- |
+| seeding 1 GB through the server, compaction, handover | 32 MB peak (warden about 45 MB RSS, quicSQL about 18 MB) |
+| restore of 1 GB | 32 MB peak |
+| one `SELECT *` over 300 MB, quicSQL defaults (64 MiB result cap) | quicSQL 448 MB: one more such query would have been an OOM kill |
+| three concurrent `SELECT *`, limits sized to 512 MiB (16 MiB cap) | quicSQL 260 MB peak, no OOM, each result `"truncated": true` |
+
+File cache fills to the limit during big writes and restores and is
+reclaimed as needed; it is not the risk. Large results are: quicSQL holds the
+whole result and its JSON encoding (about 7x the raw data) in memory, and
+`/export` builds the whole database in memory.
+
+What `warden serve` does now, from the container's memory limit:
+
+- quicSQL `max_result_bytes` and `max_request_bytes` at 1/32 of it (16 MiB at
+  512 MiB), `max_export_bytes` at 1/8, SQLite `hard_heap_limit` at 1/8,
+  `GOMEMLIMIT` at 45% for quicSQL and 15% for warden;
+- a watchdog: memory above 90% of the limit for 3 s means hand over and exit.
+  Tested with the threshold lowered to 20%: tripped at 219 MB, handed over in
+  14 ms, exited with code 1 (not OOM-killed); the next replica took the lease
+  at once (22 ms, clean handover) and had every row, including the last one
+  written before the trip;
+- a database size cap (`SQLITELESS_MAX_DB_SIZE`, PRAGMA `max_page_count`):
+  tested at 64 MiB, inserts past it failed with `database or disk is full
+  (13)`, and `/_sqliteless/status` reported `critical`.
+
+Rollout at xsmall with all of this on: 803 acked, 0 lost.

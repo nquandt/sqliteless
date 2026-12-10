@@ -57,6 +57,11 @@ type Config struct {
 	StopApp     func()
 	L0Retention time.Duration // how long L0 files outlive their compaction into L1 (local disk)
 	Log         *slog.Logger
+
+	// Limits, for /status, warnings, and the memory watchdog.
+	MaxDBBytes      int64   // the database's size cap (0: none)
+	MemoryLimit     int64   // the container's memory limit (0: none known)
+	MemoryRestartAt float64 // hand over and exit when memory stays above this share of the limit (0: never)
 }
 
 func (c Config) leaseIDPath() string {
@@ -402,6 +407,18 @@ func Run(ctx context.Context, c Config) error {
 	setState := func(s string) { mu.Lock(); state = s; mu.Unlock() }
 	getState := func() string { mu.Lock(); defer mu.Unlock(); return state }
 
+	mon := newMonitor(c)
+	mon.size = func() (int64, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		var n int64
+		err := db.SQLDB().QueryRowContext(ctx, "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()").Scan(&n)
+		return n, err
+	}
+	monStop := make(chan struct{})
+	defer close(monStop)
+	go mon.run(monStop)
+
 	if c.HealthAddr != "" {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -416,6 +433,10 @@ func Run(ctx context.Context, c Config) error {
 		// replica share localhost): writes are only accepted while this
 		// sidecar holds the lease and replicates. During a handover, after a
 		// lost lease, or if the sidecar is down, ingress stops routing here.
+		mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(mon.Status())
+		})
 		mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
 			if getState() != "serving" || g.IsClosed() {
 				http.Error(w, getState(), http.StatusServiceUnavailable)
@@ -521,6 +542,16 @@ func Run(ctx context.Context, c Config) error {
 		err := handOver("sigterm")
 		release()
 		return err
+	case <-mon.pressure:
+		// Exiting gracefully now beats being OOM-killed a moment later: the
+		// handover keeps every acknowledged write, and the platform restarts
+		// the container, which restores and serves again.
+		if err := handOver("memory"); err != nil {
+			release()
+			return err
+		}
+		release()
+		return errors.New("memory near the limit: handed over; exiting so the container restarts")
 	}
 	return nil
 }

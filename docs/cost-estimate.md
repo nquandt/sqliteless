@@ -77,6 +77,12 @@ Two things move this a lot:
   [07-harness-results.md](research/07-harness-results.md#replica-sizes)).
   `small` (0.5 vCPU, 1 GiB) doubles the compute: about $6 in scenario A.
 
+A shorter upload interval (`WARDEN_SYNC_INTERVAL`) only costs more while
+writes are continuous: the board's ~3,500 writes a month are about 3,500
+uploads at any interval. For an app that writes all day, see the table in
+[setup: sizes and limits](setup.md#sizes-and-limits) (about $3.60 a month at
+the default 1 s, $14 at 250 ms).
+
 ## Comparison
 
 Per month, database only (the app's own hosting is the same in every case).
