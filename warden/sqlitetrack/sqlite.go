@@ -122,7 +122,10 @@ func Init(ctx context.Context, c Config) error {
 	}
 	restoreStart := time.Now()
 	restoreHow := "parallel"
-	txid, err := fastRestore(ctx, rc, c.DBPath, 8, c.Log)
+	if err := os.MkdirAll(filepath.Dir(seedRawPath(c)), 0o755); err != nil {
+		return err
+	}
+	txid, err := fastRestore(ctx, rc, c.DBPath, 8, c.Log, seedRawPath(c))
 	if err != nil && !errors.Is(err, litestream.ErrTxNotAvailable) && !errors.Is(err, litestream.ErrNoSnapshots) {
 		c.Log.Warn("parallel restore failed; using litestream's restore", "err", err)
 		restoreHow = "litestream"

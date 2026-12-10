@@ -75,7 +75,11 @@ func TestFastRestoreMatchesLitestream(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := filepath.Join(dir, "b.db")
-	tb, err := fastRestore(ctx, rc, b, 4, slog.Default())
+	c := Config{DBPath: b}
+	if err := os.MkdirAll(filepath.Dir(seedRawPath(c)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tb, err := fastRestore(ctx, rc, b, 4, slog.Default(), seedRawPath(c))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +91,9 @@ func TestFastRestoreMatchesLitestream(t *testing.T) {
 
 	// Seed Litestream on the restored copy and keep writing: no snapshot, and
 	// a third restore sees the new rows.
-	c := Config{DBPath: b}
+	if _, err := os.Stat(seedRawPath(c)); err != nil {
+		t.Fatalf("restore kept no L0 copy: %v", err)
+	}
 	if err := seedLitestream(ctx, c, rc, tb); err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +128,7 @@ func TestFastRestoreMatchesLitestream(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := filepath.Join(dir, "d.db")
-	if _, err := fastRestore(ctx, rc, d, 4, slog.Default()); err != nil {
+	if _, err := fastRestore(ctx, rc, d, 4, slog.Default(), ""); err != nil {
 		t.Fatal(err)
 	}
 	chk, _ := sql.Open("sqlite", d)

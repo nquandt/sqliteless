@@ -226,9 +226,9 @@ func Run(ctx context.Context, c Config) error {
 		go http.ListenAndServe(c.HealthAddr, mux)
 	}
 
-	backup := func(why string) {
+	backup := func(bctx context.Context, why string) {
 		t0 := time.Now()
-		cmd := exec.CommandContext(ctx, "wal-g", "backup-push", c.PGData)
+		cmd := exec.CommandContext(bctx, "wal-g", "backup-push", c.PGData)
 		cmd.Stderr = os.Stderr
 		cmd.Env = append(os.Environ(), "PGHOST=127.0.0.1", "PGUSER=postgres", "PGPASSWORD=postgres")
 		if err := cmd.Run(); err != nil {
@@ -237,8 +237,10 @@ func Run(ctx context.Context, c Config) error {
 		}
 		c.Log.Info("base backup done", "why", why, "ms", time.Since(t0).Milliseconds())
 	}
+	// The first backup is not cancelled by SIGTERM: until it exists, the
+	// archive cannot restore this database.
 	if ok, _ := hasBackup(ctx); !ok {
-		backup("first")
+		backup(context.WithoutCancel(ctx), "first")
 	}
 	go func() {
 		t := time.NewTicker(c.BackupEvery)
@@ -248,7 +250,7 @@ func Run(ctx context.Context, c Config) error {
 			case <-kctx.Done():
 				return
 			case <-t.C:
-				backup("periodic")
+				backup(kctx, "periodic")
 			}
 		}
 	}()
@@ -281,6 +283,10 @@ func Run(ctx context.Context, c Config) error {
 			c.Log.Info("handed over", "reason", reason, "lsn", lsn, "segment", seg,
 				"fence_ms", fenceMS, "total_ms", time.Since(t0).Milliseconds())
 		}()
+		// A handoff must never point at an archive with no base backup.
+		if ok, err := hasBackup(cctx); err == nil && !ok {
+			backup(cctx, "before handoff")
+		}
 		if err := fence(cctx, db); err != nil {
 			c.Log.Error("fence", "err", err)
 		}

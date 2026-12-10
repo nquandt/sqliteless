@@ -26,7 +26,10 @@ import (
 // checked by its decoder; every page of the result must come from some file,
 // and when the plan carries database checksums the result must match the last
 // file's post-apply checksum.
-func fastRestore(ctx context.Context, rc litestream.ReplicaClient, path string, parallel int, log *slog.Logger) (ltx.TXID, error) {
+//
+// If keepLast is set and the plan ends with a single-TXID L0 file, a raw copy
+// of that file is written there as it streams by (seeding needs it).
+func fastRestore(ctx context.Context, rc litestream.ReplicaClient, path string, parallel int, log *slog.Logger, keepLast string) (ltx.TXID, error) {
 	plan, err := litestream.CalcRestorePlan(ctx, rc, 0, time.Time{}, log)
 	if err != nil {
 		return 0, err
@@ -76,7 +79,16 @@ func fastRestore(ctx context.Context, rc litestream.ReplicaClient, path string, 
 				return fmt.Errorf("open L%d %s-%s: %w", info.Level, info.MinTXID, info.MaxTXID, err)
 			}
 			defer r.Close()
-			dec := ltx.NewDecoder(r)
+			var src io.Reader = r
+			if idx == len(plan)-1 && keepLast != "" && info.Level == 0 && info.MinTXID == info.MaxTXID {
+				kf, err := os.Create(keepLast)
+				if err != nil {
+					return err
+				}
+				defer kf.Close()
+				src = io.TeeReader(r, kf)
+			}
+			dec := ltx.NewDecoder(src)
 			if err := dec.DecodeHeader(); err != nil {
 				return err
 			}
@@ -173,5 +185,5 @@ func readLTXHeader(ctx context.Context, rc litestream.ReplicaClient, info *ltx.F
 
 // FastRestore is fastRestore, exported for tools that compare restores.
 func FastRestore(ctx context.Context, rc litestream.ReplicaClient, path string, parallel int, log *slog.Logger) (ltx.TXID, error) {
-	return fastRestore(ctx, rc, path, parallel, log)
+	return fastRestore(ctx, rc, path, parallel, log, "")
 }
