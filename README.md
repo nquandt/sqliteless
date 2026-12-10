@@ -6,6 +6,7 @@ One image runs the same way on a laptop (Docker Compose + Azurite) and in
 Azure Container Apps (Consumption plan + Blob).
 
 - **[Setup guide](docs/setup.md)**: local, Azure, auth, connecting apps, operations, troubleshooting
+- **[Diagrams](docs/architecture.md)**: your projects and databases, what a deployment creates, cold start, rollout, crash
 - **[Why it is built this way](docs/why.md)**: the design decisions and the trade-offs
 - [Azure template reference](deploy/azure/README.md)
 
@@ -166,7 +167,7 @@ Client notes:
 - `image/Dockerfile`: the single image (distroless, warden + quicSQL, about 70 MB)
 - `compose.yaml`: the local stack
 - `deploy/azure/`: Bicep and the deploy script
-- `docs/setup.md`, `docs/why.md`: setup guide and design rationale
+- `docs/setup.md`, `docs/architecture.md`, `docs/why.md`: setup guide, diagrams, design rationale
 - `harness/`: rollout, crash, chain and cold-start tests against Azurite
 - `docs/research/`: how we got here. The Postgres track (`warden pg-*`,
   `harness/images/pg`) is kept as research only; it is not part of the product.

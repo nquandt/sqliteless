@@ -89,6 +89,33 @@ about 1 GB on `small`, a few GB on `large`.
 - https://yeongseon.github.io/azure-container-apps-practical-guide/reference/platform-limits (community)
 - https://azureossd.github.io/2025/08/26/Pod-ephemeral-storage-exceeded-with-Container-Apps
 
+### Getting more disk than the size gives
+
+Container Apps can't give a replica a bigger *local* disk independent of its
+vCPU. The options, from least to most change:
+
+| Option | Disk | Fixed monthly cost | Trade-off |
+| --- | --- | --- | --- |
+| Bigger `SIZE` (up to 4 vCPU / 8 GiB on Consumption) | about 8 GiB, community-measured | none (billed only while active) | higher per-second price while active; restore time grows with size |
+| Make the database smaller | same disk, less data | none | move large values (files, blobs, JSON documents) to Blob and keep a reference ([research/04](../../docs/research/04-blob-offload.md)); `VACUUM` |
+| Split into several databases | each gets its own replica and disk | none | one deployment per database; no cross-database transactions |
+| **Azure Files NFS mount** for `/data` | the share size, independent of vCPU | an SSD share; the provisioned v2 minimum is 32 GiB (Microsoft quoted about $3.20/month in West US 2) | needs a custom VNet for the environment; no encryption in transit; every uncached page read and every commit goes over the network; SQLite on NFS needs testing (locking, WAL shared memory) |
+| Azure Files SMB mount | the share size | none on standard (pay per GB) | not for the live database: SQLite needs byte-range locks that SMB mounts often disable (`nobrl`), and the write gate depends on them |
+| Dedicated workload profile (D4 and up) | more per node, still ephemeral | billed per node while nodes run | node start is slow, so it is not really scale to zero |
+
+The NFS mount is the only way to get a larger volume regardless of compute
+size. It also changes the design for the better in one way: the file
+survives scale-to-zero, so the restore could be skipped when the file on the
+share is already at the position in Blob, making cold start independent of
+database size. It is not built yet. It would need a VNet in the Bicep, the
+share, an init path that trusts an up-to-date file, and a harness run on
+NFS. Check Microsoft's current storage-mounts page for whether NFS mounts are
+GA or still in preview.
+
+- https://learn.microsoft.com/azure/container-apps/storage-mounts
+- https://azureossd.github.io/2025/10/17/Setting-up-a-NFS-volume-with-Azure-Container-Apps
+- https://techcommunity.microsoft.com/blog/azurestorageblog/lower-costs-and-boost-flexibility-with-azure-files-provisioned-v2/4443621
+
 ## How it behaves
 
 - **Scale to zero.** With `minReplicas = 0` the app stops after the
