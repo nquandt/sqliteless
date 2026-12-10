@@ -21,6 +21,7 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/blob"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azblob/bloberror"
@@ -72,12 +73,30 @@ type Client struct {
 
 // New connects with a connection string (Azurite or a real account).
 func New(connStr string, cfg Config, log *slog.Logger) (*Client, error) {
-	cfg.defaults()
 	svc, err := azblob.NewClientFromConnectionString(connStr, nil)
 	if err != nil {
 		return nil, err
 	}
-	return &Client{svc: svc, cfg: cfg, log: log, cont: svc.ServiceClient().NewContainerClient(cfg.Container)}, nil
+	return newClient(svc, cfg, log), nil
+}
+
+// NewWithDefaultCredential uses Azure's default credential chain (managed
+// identity in Container Apps; set AZURE_CLIENT_ID for a user-assigned one).
+func NewWithDefaultCredential(endpoint string, cfg Config, log *slog.Logger) (*Client, error) {
+	cred, err := azidentity.NewDefaultAzureCredential(nil)
+	if err != nil {
+		return nil, err
+	}
+	svc, err := azblob.NewClient(endpoint, cred, nil)
+	if err != nil {
+		return nil, err
+	}
+	return newClient(svc, cfg, log), nil
+}
+
+func newClient(svc *azblob.Client, cfg Config, log *slog.Logger) *Client {
+	cfg.defaults()
+	return &Client{svc: svc, cfg: cfg, log: log, cont: svc.ServiceClient().NewContainerClient(cfg.Container)}
 }
 
 func (c *Client) blob() *blockblob.Client { return c.cont.NewBlockBlobClient(c.cfg.Blob) }
@@ -88,7 +107,11 @@ func (c *Client) handoffBlob() *blockblob.Client {
 // Ensure creates the container and the lease blob if they are missing.
 func (c *Client) Ensure(ctx context.Context) error {
 	if _, err := c.cont.Create(ctx, nil); err != nil && !bloberror.HasCode(err, bloberror.ContainerAlreadyExists) {
-		return fmt.Errorf("create container: %w", err)
+		// A data-plane role may not be allowed to create containers; fine if
+		// the container is already there (the deployment creates it).
+		if _, perr := c.cont.GetProperties(ctx, nil); perr != nil {
+			return fmt.Errorf("create container: %w", err)
+		}
 	}
 	_, err := c.blob().UploadBuffer(ctx, []byte("lease"), &blockblob.UploadBufferOptions{
 		AccessConditions: &blob.AccessConditions{ModifiedAccessConditions: &blob.ModifiedAccessConditions{IfNoneMatch: to.Ptr(azcore.ETagAny)}},

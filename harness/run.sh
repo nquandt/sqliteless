@@ -109,7 +109,7 @@ scen_coldstart() { # MB
   replica_stop ra                      # graceful: final sync, handoff, release
   local b; b=$(up rb $PB) || return 1
   local n; n=$(count $PB pad)
-  local vol; vol=$(docker run --rm -v vol-rb:/v sqliteless-sqlite du -sm /v 2>/dev/null | cut -f1)
+  local vol; vol=$(docker run --rm -v vol-rb:/v --entrypoint /busybox/du sqliteless-sqlite -sm /v 2>/dev/null | cut -f1)
   replica_logs ra; replica_logs rb
   record "{\"track\":\"$TRACK\",\"scenario\":\"coldstart\",\"mb\":$mb,\"rows\":$rows,\"rows_restored\":${n:-0},\"seed_ms\":$seed_ms,\"disk_mb\":${vol:-0},\"b\":$b}"
   cleanup

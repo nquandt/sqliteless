@@ -38,9 +38,9 @@ import (
 type Config struct {
 	DBPath       string // /data/app.db
 	Account      string // storage account name
-	AccountKey   string
-	Endpoint     string // blob endpoint, for Azurite http://azurite:10000/devstoreaccount1
-	ConnString   string // same account, for the lease client
+	AccountKey   string // empty: managed identity (Azure's default credential chain)
+	Endpoint     string // blob endpoint, https://<account>.blob.core.windows.net/
+	ConnString   string // same account with the key, for the lease client; empty with no key
 	Container    string
 	Prefix       string // db/<project>/<name>
 	Owner        string // replica name, for logs and handoff
@@ -58,12 +58,16 @@ func (c Config) leaseIDPath() string {
 }
 
 func (c Config) leaseClient() (*lease.Client, error) {
-	return lease.New(c.ConnString, lease.Config{
+	lc := lease.Config{
 		Container: c.Container,
 		Blob:      c.Prefix + "/lease",
 		Duration:  c.LeaseTTL,
 		Renew:     c.LeaseRenew,
-	}, c.Log)
+	}
+	if c.ConnString == "" {
+		return lease.NewWithDefaultCredential(c.Endpoint, lc, c.Log)
+	}
+	return lease.New(c.ConnString, lc, c.Log)
 }
 
 func (c Config) replicaClient() *abs.ReplicaClient {
@@ -400,6 +404,17 @@ func Run(ctx context.Context, c Config) error {
 				"state": getState(), "gate_closed": g.IsClosed(), "txid": pos.TXID.String(),
 				"replica_txid": rpos.TXID.String(), "owner": c.Owner,
 			})
+		})
+		// /ready is the main container's readiness probe (the containers of a
+		// replica share localhost): writes are only accepted while this
+		// sidecar holds the lease and replicates. During a handover, after a
+		// lost lease, or if the sidecar is down, ingress stops routing here.
+		mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+			if getState() != "serving" || g.IsClosed() {
+				http.Error(w, getState(), http.StatusServiceUnavailable)
+				return
+			}
+			_, _ = w.Write([]byte("ok\n"))
 		})
 		go http.ListenAndServe(c.HealthAddr, mux)
 	}

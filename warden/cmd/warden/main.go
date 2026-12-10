@@ -1,7 +1,8 @@
 // Command warden keeps one database durable in Azure Blob Storage and makes
 // sure only one replica writes it.
 //
-//	warden sqlite-init | sqlite-run
+//	warden serve                    (main container: quicSQL for the database)
+//	warden sqlite-init | sqlite-run (init container | sidecar)
 //	warden pg-init     | pg-run | pg-wrap <postgres command...>
 //
 // Configuration comes from environment variables (see envConfig).
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/nquandt/sqliteless/warden/pgtrack"
+	"github.com/nquandt/sqliteless/warden/serve"
 	"github.com/nquandt/sqliteless/warden/sqlitetrack"
 )
 
@@ -39,32 +41,46 @@ func dur(k string, def time.Duration) time.Duration {
 	return def
 }
 
-// Azurite's well-known development account, used when nothing is set.
-const (
-	devAccount = "devstoreaccount1"
-	devKey     = "Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw=="
-)
-
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: warden sqlite-init|sqlite-run|pg-init|pg-run|pg-wrap")
+		fmt.Fprintln(os.Stderr, "usage: warden serve|sqlite-init|sqlite-run|pg-init|pg-run|pg-wrap")
 		os.Exit(2)
 	}
 	owner := env("WARDEN_OWNER", hostname())
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil)).With("owner", owner, "cmd", os.Args[1])
 
-	account := env("AZURE_STORAGE_ACCOUNT", devAccount)
-	key := env("AZURE_STORAGE_KEY", devKey)
-	endpoint := env("AZURE_BLOB_ENDPOINT", "https://"+account+".blob.azurite:10000")
-	conn := env("AZURE_STORAGE_CONNECTION_STRING",
-		fmt.Sprintf("DefaultEndpointsProtocol=%s;AccountName=%s;AccountKey=%s;BlobEndpoint=%s;",
-			strings.SplitN(endpoint, ":", 2)[0], account, key, endpoint))
+	// Storage: AZURE_STORAGE_ACCOUNT, and either AZURE_STORAGE_KEY or nothing
+	// (then managed identity through Azure's default credential chain; set
+	// AZURE_CLIENT_ID for a user-assigned identity). AZURE_BLOB_ENDPOINT
+	// overrides the endpoint (Azurite, sovereign clouds).
+	account := os.Getenv("AZURE_STORAGE_ACCOUNT")
+	key := os.Getenv("AZURE_STORAGE_KEY")
+	endpoint := env("AZURE_BLOB_ENDPOINT", "https://"+account+".blob.core.windows.net/")
+	conn := os.Getenv("AZURE_STORAGE_CONNECTION_STRING")
+	if conn == "" && key != "" {
+		conn = fmt.Sprintf("DefaultEndpointsProtocol=%s;AccountName=%s;AccountKey=%s;BlobEndpoint=%s;",
+			strings.SplitN(endpoint, ":", 2)[0], account, key, endpoint)
+	}
+	if account == "" && conn == "" && (os.Args[1] == "sqlite-init" || os.Args[1] == "sqlite-run") {
+		fmt.Fprintln(os.Stderr, "warden: set AZURE_STORAGE_ACCOUNT (and AZURE_STORAGE_KEY, or use a managed identity)")
+		os.Exit(2)
+	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
 	var err error
 	switch os.Args[1] {
+	case "serve":
+		err = serve.Exec(serve.Options{
+			DBName:     env("SQLITELESS_DB", "app"),
+			DBPath:     env("WARDEN_DB", "/data/app.db"),
+			Listen:     env("SQLITELESS_LISTEN", "0.0.0.0:7775"),
+			Token:      os.Getenv("SQLITELESS_TOKEN"),
+			ReadToken:  os.Getenv("SQLITELESS_READ_TOKEN"),
+			Open:       os.Getenv("SQLITELESS_OPEN") == "true",
+			ConfigFile: os.Getenv("SQLITELESS_QUICSQL_CONFIG"),
+		})
 	case "sqlite-gate":
 		err = sqlitetrack.HoldGate(os.Args[2])
 	case "sqlite-init", "sqlite-run":

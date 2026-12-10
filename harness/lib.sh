@@ -37,7 +37,7 @@ azurite_up() {
 common_env() { # NAME
   echo "-e SSL_CERT_DIR=/etc/ssl/certs:/certs -v $HARNESS/certs:/certs:ro"
   echo "-e WARDEN_OWNER=$1 -e WARDEN_LEASE_TTL=$LEASE_TTL -e WARDEN_LEASE_RENEW=$LEASE_RENEW"
-  echo "-e AZURE_STORAGE_ACCOUNT=$ACCOUNT -e AZURE_STORAGE_KEY=$KEY"
+  echo "-e AZURE_STORAGE_ACCOUNT=$ACCOUNT -e AZURE_STORAGE_KEY=$KEY -e AZURE_BLOB_ENDPOINT=https://$ACCOUNT.blob.azurite:10000"
 }
 
 wait_until() { # timeout-seconds command...
@@ -52,7 +52,7 @@ wait_until() { # timeout-seconds command...
 # Container Apps. Without it the sidecar loses the network the moment the app
 # container exits, and its final upload fails.
 pod_up() { # NAME HOSTPORT CONTAINERPORT
-  docker run -d --name "$1-pod" --network $NET -p "$2:$3" sqliteless-sqlite sleep 2147483647 >/dev/null
+  docker run -d --name "$1-pod" --network $NET -p "$2:$3" --entrypoint /busybox/sleep sqliteless-sqlite 2147483647 >/dev/null
 }
 
 # ---------- SQLite track (quicSQL + warden + Litestream) ----------
@@ -66,14 +66,14 @@ sqlite_up() { # NAME HOSTPORT
   docker volume create "vol-$n" >/dev/null
   # shellcheck disable=SC2046
   docker run --rm --name "$n-init" --network $NET -v "vol-$n:/data" $(common_env "$n") \
-    -e WARDEN_PREFIX="db/$RUN/app" sqliteless-sqlite warden sqlite-init 2> "$OUT/$RUN-$n-init.log" || {
+    -e WARDEN_PREFIX="db/$RUN/app" sqliteless-sqlite sqlite-init 2> "$OUT/$RUN-$n-init.log" || {
       log "$n init failed"; tail -5 "$OUT/$RUN-$n-init.log" >&2; return 1; }
   local t_init; t_init=$(now_ms)
   pod_up "$n" "$port" 7775
-  docker run -d --name "$n" --network "container:$n-pod" -v "vol-$n:/data" sqliteless-sqlite >/dev/null
+  docker run -d --name "$n" --network "container:$n-pod" -v "vol-$n:/data" -e SQLITELESS_OPEN=true sqliteless-sqlite serve >/dev/null
   # shellcheck disable=SC2046
   docker run -d --name "$n-warden" --network "container:$n-pod" -v "vol-$n:/data" $(common_env "$n") \
-    -e WARDEN_PREFIX="db/$RUN/app" sqliteless-sqlite warden sqlite-run >/dev/null
+    -e WARDEN_PREFIX="db/$RUN/app" sqliteless-sqlite sqlite-run >/dev/null
   wait_until 60 sqlite_q "$port" "SELECT 1" || { log "$n never served"; return 1; }
   local t_ready; t_ready=$(now_ms)
   echo "{\"replica\":\"$n\",\"init_ms\":$((t_init - t0)),\"ready_ms\":$((t_ready - t0))}"

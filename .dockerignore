@@ -1,0 +1,4 @@
+*
+!warden/
+!image/
+warden/**/*_test.go

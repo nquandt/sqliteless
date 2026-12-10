@@ -1,0 +1,150 @@
+# sqliteless
+
+Scale-to-zero SQLite on Azure. The database lives in Azure Blob Storage; a
+small container serves it over HTTP only while something is talking to it.
+One image runs the same way on a laptop (Docker Compose + Azurite) and in
+Azure Container Apps (Consumption plan + Blob).
+
+```
+            HTTPS (Hrana / JSON)                 Blob Storage
+ app(s) ───────────────────────▶ Container App ◀──────────────▶  db/<name>/app/
+                                 ┌──────────────────────────┐    ├─ ltx/…     (Litestream)
+                                 │ init     warden sqlite-init   └─ lease blob (one writer)
+                                 │ main     quicSQL  :7775   │
+                                 │ sidecar  warden sqlite-run│
+                                 └──── EmptyDir /data ───────┘
+```
+
+- **quicSQL** serves `/data/app.db` over Hrana (the libSQL protocol, so
+  `@libsql/client` and the other libSQL SDKs work) and a plain JSON
+  `/<db>/query` endpoint, with bearer-token auth.
+- **warden** (this repo) owns durability:
+  - `sqlite-init` takes the blob lease and restores the database from Blob,
+    decoding the Litestream files in parallel.
+  - `sqlite-run` keeps the lease and streams changes to Blob (Litestream,
+    about once a second). On stop it fences writes, syncs, and hands the
+    lease to the next replica.
+- **One writer.** The blob lease is the lock: max one replica, and a new
+  revision takes over from the old one without losing acknowledged writes.
+
+Measured with the local harness (`harness/`, results in
+[docs/research/07-harness-results.md](docs/research/07-harness-results.md)):
+
+| | 10 MB | 100 MB | 1 GB |
+| --- | --- | --- | --- |
+| cold start to first query | 0.8 s | 1.1 s | 3.5 s |
+| local disk used | 11 MB | 103 MB | 1027 MB |
+
+Rollout hand-over loses no acknowledged writes. A hard crash loses at most the
+last sync interval (about a second; 2-3 rows at 50 writes/s in the tests).
+
+## Good fit / not a fit
+
+- Good: side projects, internal tools, agents, per-tenant databases, anything
+  idle most of the day, databases up to a few GB.
+- Not a fit: one database needing several writers or many GB, steady heavy
+  traffic (an always-on database is cheaper then), or zero-loss-on-crash
+  requirements. Past a few GB, split the data across databases or move to a
+  managed SQL server.
+
+## Run it locally
+
+```bash
+docker compose up -d --build
+```
+
+```bash
+curl -s localhost:7775/app/query -d '{"sql":"create table notes(id integer primary key, body text)"}'
+```
+
+```bash
+curl -s localhost:7775/app/query -d '{"sql":"select * from notes"}'
+```
+
+`docker compose down` then `up` restores the database from Azurite, the same
+path a new replica takes in Azure. `docker compose down -v` deletes it.
+Local runs have no auth by default; `SQLITELESS_TOKEN=<16+ chars> docker compose up -d`
+turns it on.
+
+## Deploy to Azure
+
+```bash
+RESOURCE_GROUP=rg-sqliteless LOCATION=eastus ./deploy/azure/deploy.sh
+```
+
+It builds the image in your registry, deploys `deploy/azure/main.bicep`
+(storage account, managed identity, Container Apps environment and app), and
+prints the URL and the token. See [deploy/azure/README.md](deploy/azure/README.md).
+
+## Use it from code
+
+Same client code locally and in the cloud; only the URL and the token change.
+
+```js
+import { createClient } from "@libsql/client";
+
+const db = createClient({
+  url: process.env.DATABASE_URL,        // http://localhost:7775/app/  or  https://<app>.azurecontainerapps.io/app/
+  authToken: process.env.DATABASE_TOKEN // unset locally
+});
+
+await db.execute("insert into notes(body) values (?)", ["hello"]);
+const { rows } = await db.execute("select * from notes");
+```
+
+Plain HTTP works too:
+
+```bash
+curl -s "$DATABASE_URL/query" -H "authorization: Bearer $DATABASE_TOKEN" \
+  -d '{"sql":"select count(*) from notes"}'
+```
+
+Unit tests and throwaway agent work can skip the server entirely and use
+`url: "file:local.db"` with the same client.
+
+Client notes:
+
+- The first request after an idle period waits for the cold start (a few
+  seconds); set client timeouts to 30 s or more and retry on 502/503.
+- Several app replicas can share one database: they all talk to the single
+  sqliteless replica.
+- Keep transactions short. The writer is one SQLite connection; interactive
+  transactions hold it.
+
+## Configuration
+
+`warden serve` (main container):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `SQLITELESS_DB` | `app` | database name, the URL path |
+| `SQLITELESS_TOKEN` | | read-write token (16+ chars); required unless `SQLITELESS_OPEN=true` |
+| `SQLITELESS_READ_TOKEN` | | optional read-only token |
+| `SQLITELESS_OPEN` | | `true` serves without auth when no token is set (local only) |
+| `SQLITELESS_LISTEN` | `0.0.0.0:7775` | listen address |
+| `SQLITELESS_QUICSQL_CONFIG` | | use your own quicSQL config file instead |
+
+`warden sqlite-init` / `sqlite-run` (init container and sidecar):
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `AZURE_STORAGE_ACCOUNT` | | storage account (required) |
+| `AZURE_STORAGE_KEY` | | shared key; without it the managed identity is used (`AZURE_CLIENT_ID` picks a user-assigned one) |
+| `AZURE_BLOB_ENDPOINT` | `https://<account>.blob.core.windows.net/` | blob endpoint |
+| `WARDEN_CONTAINER` | `sqliteless` | blob container |
+| `WARDEN_PREFIX` | `db/default/app` | blob prefix for this database |
+| `WARDEN_DB` | `/data/app.db` | local database path |
+| `WARDEN_SYNC_INTERVAL` | `1s` | replication interval (worst-case crash loss) |
+| `WARDEN_DRAIN_WAIT` | `50s` | how long a stop waits for the hand-over |
+| `WARDEN_LEASE_TTL` / `WARDEN_LEASE_RENEW` | `15s` / `2s` | blob lease timing |
+| `WARDEN_HEALTH_ADDR` | `:7790` | `/health` (liveness), `/ready` (serving and writable) |
+
+## Repository
+
+- `warden/`: the Go binary (`serve`, `sqlite-init`, `sqlite-run`, lease, restore)
+- `image/Dockerfile`: the single image (distroless, warden + quicSQL, about 70 MB)
+- `compose.yaml`: the local stack
+- `deploy/azure/`: Bicep and the deploy script
+- `harness/`: rollout, crash, chain and cold-start tests against Azurite
+- `docs/research/`: how we got here. The Postgres track (`warden pg-*`,
+  `harness/images/pg`) is kept as research only; it is not part of the product.

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-# Build host binaries and the two harness images.
+# Build the two harness images. The SQLite track uses the product image
+# (image/Dockerfile) on distroless :debug, which adds busybox for the harness.
+# Behind a TLS-intercepting proxy: EXTRA_CA=/path/to/ca.pem ./build.sh
 set -euo pipefail
 cd "$(dirname "$0")"
 mkdir -p bin certs
@@ -10,10 +12,10 @@ if [ ! -f certs/azurite.crt ]; then
     -addext "subjectAltName=DNS:devstoreaccount1.blob.azurite,DNS:azurite,DNS:localhost,IP:127.0.0.1" 2>/dev/null
 fi
 (cd ../warden && CGO_ENABLED=0 go build -trimpath -o ../harness/bin/warden ./cmd/warden)
-[ -x bin/quicsql ] || GOBIN=$PWD/bin CGO_ENABLED=0 go install quicsql.net/cmd/quicsql@v0.6.0
 if [ ! -x bin/wal-g ]; then
   curl -sSL https://github.com/wal-g/wal-g/releases/download/v3.0.11/wal-g-pg-24.04-amd64.tar.gz | tar xz -C bin
   mv bin/wal-g-pg-24.04-amd64 bin/wal-g
 fi
-docker build -q -t sqliteless-sqlite -f images/sqlite/Dockerfile .
+docker build -q ${EXTRA_CA:+--secret id=extra_ca,src=$EXTRA_CA} \
+  --build-arg BASE=gcr.io/distroless/static-debian12:debug -t sqliteless-sqlite -f ../image/Dockerfile ..
 docker build -q -t sqliteless-pg -f images/pg/Dockerfile .

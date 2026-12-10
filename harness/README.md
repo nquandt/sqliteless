@@ -39,7 +39,7 @@ Needs Docker, Go 1.26 (auto-downloaded toolchain), Node 22, `psql`, `curl`.
 
 ```bash
 cd harness
-./build.sh                 # warden + quicSQL + WAL-G binaries, both images
+./build.sh                 # product image (image/Dockerfile, :debug base) + pg research image
 (cd driver && npm install)
 ./run.sh sqlite rollout    # or: crash | chain | coldstart <MB> | all
 ./run.sh pg rollout

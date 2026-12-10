@@ -1,0 +1,282 @@
+// sqliteless on Azure: one SQLite database served over HTTP (Hrana + JSON)
+// from a scale-to-zero Container App, durable in Azure Blob Storage.
+//
+//   replica = init container (restore) + quicSQL + warden sidecar (Litestream,
+//             blob lease, write gate), sharing a replica-scoped EmptyDir volume
+//
+// Single writer: maxReplicas is fixed at 1 and revisions are single-mode. A new
+// revision's replica breaks the blob lease; the old one fences, syncs, hands
+// over and releases (see docs/research/07-harness-results.md).
+//
+// Storage access uses a user-assigned managed identity (no account keys; shared
+// key access is disabled on the account).
+
+targetScope = 'resourceGroup'
+
+@description('Prefix for resource names. Also the database folder in Blob: db/<name>/<databaseName>.')
+@minLength(3)
+@maxLength(20)
+param name string = 'sqliteless'
+
+param location string = resourceGroup().location
+
+@description('Container image, e.g. myregistry.azurecr.io/sqliteless:1.0.0 (build: image/Dockerfile).')
+param image string
+
+@description('Azure Container Registry in this resource group to pull the image from with the managed identity. Empty for a public image.')
+param acrName string = ''
+
+@description('Bearer token for read-write access (principal "app"). At least 16 characters.')
+@secure()
+@minLength(16)
+param appToken string
+
+@description('Optional bearer token for read-only access (principal "reader").')
+@secure()
+param readToken string = ''
+
+@description('Database name: the URL path (https://<app>/<databaseName>/) and the file name.')
+param databaseName string = 'app'
+
+@description('''Replica size. Ephemeral disk (database + recent changes) grows with vCPU:
+small 0.75 vCPU, medium 1.25 vCPU, large 2 vCPU in total. Keep the database well
+under the replica's ephemeral storage (about 4 GiB at <= 1 vCPU, 8 GiB above).''')
+@allowed(['small', 'medium', 'large'])
+param size string = 'small'
+
+@description('0 scales to zero when idle (cold start = restore from Blob). 1 keeps one replica warm.')
+@allowed([0, 1])
+param minReplicas int = 0
+
+@description('Concurrent HTTP requests per replica before Container Apps would want more replicas (it never gets more than one).')
+param concurrentRequests int = 100
+
+@allowed(['Standard_LRS', 'Standard_ZRS', 'Standard_GRS', 'Standard_RAGRS', 'Standard_GZRS', 'Standard_RAGZRS'])
+param storageSku string = 'Standard_LRS'
+
+@description('Storage account name (globally unique, 3-24 lowercase letters and digits).')
+@minLength(3)
+@maxLength(24)
+param storageAccountName string = 'st${uniqueString(resourceGroup().id, name)}'
+
+param logRetentionDays int = 30
+
+// vCPU / memory per container. Every total below (app containers, and app +
+// init container) is a valid Consumption combination (0.25 vCPU steps, 2 GiB
+// per vCPU), whether or not the platform counts the init container.
+var sizes = {
+  small: { main: { cpu: json('0.5'), memory: '1Gi' } }
+  medium: { main: { cpu: json('1.0'), memory: '2Gi' } }
+  large: { main: { cpu: json('1.75'), memory: '3.5Gi' } }
+}
+var mainResources = sizes[size].main
+var sidecarResources = { cpu: json('0.25'), memory: '0.5Gi' }
+
+var blobContainer = 'sqliteless'
+var dbPath = '/data/${databaseName}.db'
+var storageBlobDataContributor = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe'
+var acrPull = '7f951dda-4ed3-4680-a7ca-43fe172d538d'
+
+resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-${name}'
+  location: location
+}
+
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: storageAccountName
+  location: location
+  kind: 'StorageV2'
+  sku: { name: storageSku }
+  properties: {
+    accessTier: 'Hot'
+    allowBlobPublicAccess: false
+    allowSharedKeyAccess: false
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
+  parent: storage
+  name: 'default'
+}
+
+resource container 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: blobContainer
+  properties: { publicAccess: 'None' }
+}
+
+resource blobRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: storage
+  name: guid(storage.id, identity.id, storageBlobDataContributor)
+  properties: {
+    principalId: identity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', storageBlobDataContributor)
+  }
+}
+
+resource acr 'Microsoft.ContainerRegistry/registries@2023-07-01' existing = if (!empty(acrName)) {
+  name: acrName
+}
+
+resource acrRole 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (!empty(acrName)) {
+  scope: acr
+  name: guid(resourceGroup().id, acrName, identity.id, acrPull)
+  properties: {
+    principalId: identity.properties.principalId
+    principalType: 'ServicePrincipal'
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPull)
+  }
+}
+
+resource logs 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
+  name: 'log-${name}'
+  location: location
+  properties: {
+    sku: { name: 'PerGB2018' }
+    retentionInDays: logRetentionDays
+  }
+}
+
+resource environment 'Microsoft.App/managedEnvironments@2024-03-01' = {
+  name: 'cae-${name}'
+  location: location
+  properties: {
+    appLogsConfiguration: {
+      destination: 'log-analytics'
+      logAnalyticsConfiguration: {
+        customerId: logs.properties.customerId
+        sharedKey: logs.listKeys().primarySharedKey
+      }
+    }
+  }
+}
+
+// Storage settings for the init container and the sidecar.
+var storageEnv = [
+  { name: 'AZURE_STORAGE_ACCOUNT', value: storage.name }
+  { name: 'AZURE_BLOB_ENDPOINT', value: storage.properties.primaryEndpoints.blob }
+  { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
+  { name: 'WARDEN_CONTAINER', value: blobContainer }
+  { name: 'WARDEN_PREFIX', value: 'db/${name}/${databaseName}' }
+  { name: 'WARDEN_DB', value: dbPath }
+  // Hold the write gate for the app to exit, within the grace period below.
+  { name: 'WARDEN_DRAIN_WAIT', value: '45s' }
+]
+
+var tokenSecrets = concat(
+  [{ name: 'app-token', value: appToken }],
+  empty(readToken) ? [] : [{ name: 'read-token', value: readToken }]
+)
+var tokenEnv = concat(
+  [{ name: 'SQLITELESS_TOKEN', secretRef: 'app-token' }],
+  empty(readToken) ? [] : [{ name: 'SQLITELESS_READ_TOKEN', secretRef: 'read-token' }]
+)
+
+var dataMount = [{ volumeName: 'data', mountPath: '/data' }]
+
+resource app 'Microsoft.App/containerApps@2024-03-01' = {
+  name: 'ca-${name}'
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${identity.id}': {} }
+  }
+  dependsOn: [blobRole, acrRole, container]
+  properties: {
+    managedEnvironmentId: environment.id
+    configuration: {
+      activeRevisionsMode: 'Single'
+      ingress: {
+        external: true
+        targetPort: 7775
+        transport: 'http'
+        allowInsecure: false
+        traffic: [{ latestRevision: true, weight: 100 }]
+      }
+      secrets: tokenSecrets
+      registries: empty(acrName) ? [] : [{ server: acr!.properties.loginServer, identity: identity.id }]
+    }
+    template: {
+      // SIGTERM reaches every container at once; the sidecar needs time to
+      // fence, sync the last writes to Blob, and release the lease.
+      terminationGracePeriodSeconds: 60
+      initContainers: [
+        {
+          name: 'restore'
+          image: image
+          args: ['sqlite-init']
+          env: storageEnv
+          resources: mainResources
+          volumeMounts: dataMount
+        }
+      ]
+      containers: [
+        {
+          name: 'sqlite'
+          image: image
+          args: ['serve']
+          env: concat([
+            { name: 'SQLITELESS_DB', value: databaseName }
+            { name: 'WARDEN_DB', value: dbPath }
+          ], tokenEnv)
+          resources: mainResources
+          volumeMounts: dataMount
+          probes: [
+            {
+              type: 'Startup'
+              httpGet: { path: '/_health', port: 7775 }
+              periodSeconds: 1
+              failureThreshold: 60
+            }
+            {
+              type: 'Liveness'
+              httpGet: { path: '/_health', port: 7775 }
+              periodSeconds: 10
+            }
+            {
+              // The sidecar's view: lease held, replicating, gate open.
+              type: 'Readiness'
+              httpGet: { path: '/ready', port: 7790 }
+              periodSeconds: 2
+              failureThreshold: 2
+            }
+          ]
+        }
+        {
+          name: 'warden'
+          image: image
+          args: ['sqlite-run']
+          env: storageEnv
+          resources: sidecarResources
+          volumeMounts: dataMount
+          probes: [
+            {
+              type: 'Liveness'
+              httpGet: { path: '/health', port: 7790 }
+              periodSeconds: 10
+            }
+          ]
+        }
+      ]
+      volumes: [{ name: 'data', storageType: 'EmptyDir' }]
+      scale: {
+        minReplicas: minReplicas
+        maxReplicas: 1
+        rules: [
+          {
+            name: 'http'
+            http: { metadata: { concurrentRequests: string(concurrentRequests) } }
+          }
+        ]
+      }
+    }
+  }
+}
+
+@description('Base URL for clients: libSQL (https) and the JSON API (<url>query).')
+output url string = 'https://${app.properties.configuration.ingress.fqdn}/${databaseName}/'
+output storageAccount string = storage.name
+output containerApp string = app.name

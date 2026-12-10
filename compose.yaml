@@ -1,0 +1,67 @@
+# sqliteless locally: the same image and the same three roles as the cloud
+# replica, with Azurite standing in for Azure Blob Storage.
+#
+#   docker compose up -d --build        # http://localhost:7775/app/
+#   docker compose down                 # graceful: the sidecar syncs and hands over
+#   docker compose down -v              # also forget the local copy and Azurite
+#
+# The database survives `down`/`up`: on every start the init container restores
+# it from (local) Blob, exactly as a new replica does in Azure.
+#
+# No auth by default (SQLITELESS_OPEN=true). Setting SQLITELESS_TOKEN turns auth on:
+#   SQLITELESS_TOKEN=$(openssl rand -hex 24) docker compose up -d
+
+x-image: &image
+  image: sqliteless:local
+  build: { context: ., dockerfile: image/Dockerfile }
+
+# Azurite's well-known development account (public, local only).
+x-storage: &storage
+  AZURE_STORAGE_ACCOUNT: devstoreaccount1
+  AZURE_STORAGE_KEY: Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUzFT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==
+  AZURE_BLOB_ENDPOINT: http://azurite:10000/devstoreaccount1
+  WARDEN_CONTAINER: sqliteless
+  WARDEN_PREFIX: db/local/app
+
+services:
+  azurite:
+    image: mcr.microsoft.com/azure-storage/azurite
+    command: azurite-blob --blobHost 0.0.0.0 --location /data --skipApiVersionCheck --loose
+    volumes: [azurite:/data]
+
+  # init container: take the lease, restore /data/app.db from Blob.
+  restore:
+    <<: *image
+    command: [sqlite-init]
+    environment: *storage
+    volumes: [data:/data]
+    depends_on: [azurite]
+    restart: on-failure
+
+  # main container: quicSQL serving /data/app.db (Hrana + JSON over HTTP).
+  sqlite:
+    <<: *image
+    command: [serve]
+    environment:
+      SQLITELESS_DB: app
+      SQLITELESS_TOKEN: ${SQLITELESS_TOKEN:-}
+      SQLITELESS_OPEN: ${SQLITELESS_OPEN:-true}
+    ports: ["7775:7775"]
+    volumes: [data:/data]
+    depends_on:
+      restore: { condition: service_completed_successfully }
+    stop_grace_period: 60s
+
+  # sidecar: keep the lease, replicate to Blob, fence and hand over on stop.
+  warden:
+    <<: *image
+    command: [sqlite-run]
+    environment: *storage
+    volumes: [data:/data]
+    depends_on:
+      restore: { condition: service_completed_successfully }
+    stop_grace_period: 60s
+
+volumes:
+  data: {}
+  azurite: {}
