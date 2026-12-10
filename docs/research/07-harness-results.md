@@ -156,3 +156,54 @@ this sandbox is of the same order, so this was not chased further.
 After `warden serve` became a gateway in front of quicSQL (Entra roles, the
 explorer), the same image again: rollout 764 acked, 0 lost; crash 2 lost
 (24 ms window), recovery 14.8 s; cold start 100 MB ready in 1.5 s.
+
+## Replica sizes
+
+Measured with docker CPU and memory limits standing in for Container Apps
+sizes (`RES_MAIN`, `RES_SIDE` in the harness). "Ready" is from replica start
+to the first answered query, restore included.
+
+**One container** (`warden serve` with Blob set, the product layout):
+
+| Size | 10 MB | 100 MB | 1 GB | Rollout | Crash |
+| --- | --- | --- | --- | --- | --- |
+| xsmall, 0.25 vCPU / 0.5 GiB | 1.3 s | 3.3 s | 24.3 s, 262,144/262,144 rows, handover 107 ms | 799 acked, 0 lost | 23 lost (539 ms window), recovery 14.1 s |
+| small, 0.5 / 1 GiB | | 1.75 s | | 724 acked, 0 lost | |
+
+**Init + main + sidecar** (the earlier layout, `LAYOUT=sidecar`):
+
+| Size (main + sidecar) | 10 MB | 100 MB | 1 GB |
+| --- | --- | --- | --- |
+| 0.25 + 0.25 vCPU | 1.6 s | 4.0 s | 24.5 s |
+| 0.5 + 0.25 vCPU | 1.2 s | 2.5 s | 20.2 s, **6,000 rows lost** (see below) |
+
+Same total CPU, 100 MB, writes through the server: one container at 0.5 vCPU
+seeded in 6.5 s and was ready in 1.75 s; the sidecar layout at 0.25 + 0.25
+took 8.4 s and 4.0 s. Sharing the CPU beats fixed slices: the restore, the
+server and Litestream are busy at different times. At 0.25 vCPU, seeding
+1 GB took 191 s (one writer, Litestream compacting alongside); a small team's
+app writes far less than that.
+
+The rollouts' longest pause between acknowledged writes (about 3.1 s, one
+5 s client timeout) is the same at 0.25 and 0.5 vCPU: it is the handover
+window (lease break, gate, final sync, new replica restore), not CPU.
+
+Crash loss is the writes since the last upload. With Litestream sharing a
+quarter vCPU under 50 writes/s that window grew to about half a second (from
+tens of milliseconds unthrottled).
+
+**The 6,000-row loss** (sidecar layout, 0.25 vCPU sidecar, 1 GB): at SIGTERM
+the sidecar was running a 390 MB L1 compaction. The final upload timed out
+after Litestream's fixed 30 s, and the handover returned an error without
+recording a position; the next replica restored after the lease expired and
+was missing the last acknowledged transaction. Fixed in the handover: it now
+stops compaction first, gives the final sync the whole drain budget
+(`WARDEN_DRAIN_WAIT` minus 5 s), and records the handover only if Blob has
+every local transaction. If it still can't, it keeps the lease and logs an
+error instead of handing over a wrong position. With the fix, the 1 GB run
+in one container at 0.25 vCPU restored every row.
+
+**Recommendation:** `xsmall` (0.25 vCPU / 0.5 GiB, one container) for small
+databases and light write load; it's the template default. Use `small` or
+larger for databases near 1 GB (a cold start halves roughly with each size
+step) or sustained bulk writes.

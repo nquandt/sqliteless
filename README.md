@@ -47,7 +47,8 @@ Measured with the local harness (`harness/`, results in
 
 | | 10 MB | 100 MB | 1 GB |
 | --- | --- | --- | --- |
-| cold start to first query | 1.2 s | 1.6 s | 4.7 s |
+| cold start to first query, unthrottled | 1.2 s | 1.6 s | 4.7 s |
+| cold start at `xsmall` (0.25 vCPU / 0.5 GiB, the default) | 1.3 s | 3.3 s | 24 s |
 | local disk used | 11 MB | 103 MB | 1027 MB |
 
 Rollout hand-over loses no acknowledged writes. A hard crash loses at most the
