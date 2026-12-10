@@ -41,7 +41,7 @@ Needs Docker, Go 1.26 (auto-downloaded toolchain), Node 22, `psql`, `curl`.
 cd harness
 ./build.sh                 # warden + quicSQL + WAL-G binaries, both images
 (cd driver && npm install)
-./run.sh sqlite rollout    # or: crash | coldstart <MB> | all
+./run.sh sqlite rollout    # or: crash | chain | coldstart <MB> | all
 ./run.sh pg rollout
 ```
 
@@ -59,6 +59,8 @@ containers trust it through `SSL_CERT_DIR`.
   "ingress" moves to B, A gets SIGTERM. Every acknowledged id must be on B.
 - **crash**: same writer, then A is SIGKILLed. B waits for the lease to expire
   (15 s), restores, serves. Lost acknowledged writes = the durability window.
+- **chain**: A writes, stops; B restores and writes more, stops; C restores
+  and must have everything (checks that a restored replica keeps replicating).
 - **coldstart MB**: seed MB of incompressible rows, stop A cleanly, time B's
   init (lease + restore) and time to first query.
 

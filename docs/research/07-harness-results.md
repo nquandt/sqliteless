@@ -18,11 +18,12 @@ real client (`@libsql/client` over Hrana, `pg`), 3 s timeout.
 | Rollout: longest write gap | 3.1 s (one client timeout) | 1.7 s (12 read-only errors, 1 conn error) |
 | **Crash** (SIGKILL): acked writes lost | 2 (22 ms window) | 222 (4.7 s) at `archive_timeout=5`; 40 (0.8 s) at `archive_timeout=1` |
 | Crash: recovery (lease expiry + restore) | 14.8 s | 14.7–14.9 s |
-| **Cold start**, 10 MB (init / first query) | 0.7 s / 1.1 s | 0.7 s / 1.6 s |
-| Cold start, 100 MB | 3.4 s / 3.9 s | 0.9 s / 2.1 s |
-| Cold start, 1 GB | 36.4 s / 36.9 s | 2.8 s / 4.2 s |
-| Local disk for a 1 GB database | 2.0 GB | 1.5 GB |
+| **Cold start**, 10 MB (init / first query) | 0.4 s / 0.8 s (was 0.7 / 1.1) | 0.7 s / 1.6 s |
+| Cold start, 100 MB | 0.7 s / 1.1 s (was 3.4 / 3.9) | 0.9 s / 2.1 s |
+| Cold start, 1 GB | 3.0 s / 3.5 s (was 36.4 / 36.9) | 2.8 s / 4.2 s |
+| Local disk after a cold start, 1 GB database | 1.0 GB (was 2.0) | 1.5 GB |
 | All rows restored after a clean stop (10 MB, 100 MB, 1 GB) | yes | yes |
+| **Chain** A → B (writes more) → C: C has everything | yes | yes |
 
 ## What the harness taught us
 
@@ -63,30 +64,73 @@ real client (`@libsql/client` over Hrana, `pg`), 3 s timeout.
 - **Crash recovery is the lease TTL.** Both tracks take ~15 s after a
   SIGKILL because the new owner waits for the 15 s lease to expire. A
   shorter TTL trades renewal traffic and false losses for faster recovery.
-- **Cold start**: below ~100 MB both tracks are about a second, which fits
-  scale to zero. At 1 GB the Postgres track wins clearly: WAL-G fetches one
-  base backup in parallel (2.8 s), while the SQLite track spends 15 s in
-  Litestream's restore and **21 s priming**, because Litestream writes and
-  uploads a fresh 1 GB snapshot when it opens a restored database.
-- **Disk**: the SQLite track needs about 2× the database (Litestream keeps
-  local LTX files next to the database).
+- **Cold start**: about a second up to 100 MB on both tracks, and 3–4 s at
+  1 GB, which fits scale to zero. (First numbers for SQLite were 3.9 s and
+  36.9 s; see below for what changed.)
+- **Disk**: the SQLite track now needs about 1× the database after a cold
+  start, plus Litestream's L0 files for the last minute or two of writes
+  (`WARDEN_L0_RETENTION`, 1 min by default; Litestream's default is 5).
+
+## SQLite cold start: from 36.9 s to 3.5 s at 1 GB
+
+The first run spent 15 s in Litestream's restore and 21 s in the "prime"
+(item 1 above), and left 2× the database on disk. Two changes in
+`warden/sqlitetrack`:
+
+1. **Seed instead of snapshot** (`seed.go`). Litestream continues
+   incrementally only if its newest local L0 file names a WAL position that
+   matches the live WAL (salts and offset). After a restore there is no WAL,
+   so its first sync always took a full snapshot: the whole database written
+   to a local L0 file and uploaded again. Init now writes a WAL holding one
+   commit frame that is an exact copy of page 1 (it changes nothing), with
+   fixed salts and a non-zero checkpoint sequence (SQLite then keeps those
+   salts and appends after the frame), and installs the replica's own newest
+   L0 file with only its WAL fields rewritten to point just past that frame.
+   Litestream accepts a position one frame past the header without comparing
+   pages. The restore already streamed that L0 file, so it keeps a copy;
+   seeding patches its header and file checksum in place. Cost: milliseconds,
+   no upload, no extra disk. If anything does not fit (no single-TXID L0, size
+   mismatch, old LTX page format), init falls back to the snapshot prime.
+2. **Parallel restore** (`restore.go`). Litestream's restore merges the plan
+   into one LTX stream, compressing and checksumming every page, then decodes
+   it, on one core (9 s for 1 GB even from local files). Warden writes each
+   plan file's pages straight into the database file, newest version of a
+   page wins (per-page owner under striped locks), with files decoded in
+   parallel; each file's checksum is still verified and every page must be
+   covered. Byte-identical to Litestream's restore on the 1 GB replica
+   (`cmd/restorecheck`), 3.3 s instead of 9.1 s. Litestream's restore stays
+   as the fallback.
+
+Tests (`go test ./sqlitetrack/`): SQLite keeps the salts of a one-frame WAL;
+restore equality across growth, VACUUM shrink and L1 compaction; a seeded
+replica's next write is an incremental L0 file (no snapshot); a third
+generation restores intact. The harness `chain` scenario checks the same
+across three real replicas.
+
+Litestream 0.5 writes LTX files with the no-checksum flag, so neither restore
+can compare the result with a database checksum; both rely on per-file
+checksums. Warden checks the database checksum when the files carry one.
+
+## Also fixed in this round
+
+- Postgres: a replica stopped before its first base backup finished handed
+  over to an archive with no backup, and the next replica (correctly) refused
+  to start empty. The first backup now survives SIGTERM, and a handover makes
+  sure a base backup exists before fencing.
 
 ## Next work on the SQLite track
 
-- Cut the prime: seed Litestream's local position from the restored LTX
-  files instead of letting it snapshot and re-upload the whole database.
-  This is the largest cold-start cost at 1 GB.
-- Prune Litestream's local LTX files more aggressively to bring disk use
-  closer to 1×.
 - The rollout's 3.1 s gap is one client request that waited behind the gate
   and hit the writer's 3 s timeout; the old replica's quicSQL could fail fast
   instead of queueing during handoff.
+- A replica that writes heavily still holds recent L0 files locally (about
+  2× while the seed of 1 GB was running); the retention bounds this in time,
+  not in bytes.
 
 ## Verdict so far
 
 Both tracks meet the core goals: scale to zero, single writer via a Blob
 lease, no lost writes on rollouts or clean stops, and about one-second cold
 starts for small databases. The SQLite track has the tighter crash window
-and the lighter local story (`file:` locally, Hrana in the cloud). The
-Postgres track restores large databases much faster today. The SQLite
-track's 1 GB cold start is mostly the prime, which we can fix.
+and the lighter local story (`file:` locally, Hrana in the cloud). The SQLite
+track's 1 GB cold start is now 3.5 s, on par with Postgres, with 1× disk.
