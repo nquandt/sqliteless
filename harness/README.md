@@ -8,17 +8,30 @@ cold start, rollout handoff, crash loss.
 
 Container Apps runs a replica as an init container, a main container and a
 sidecar that share a network namespace and a replica-scoped volume. The
-harness does the same with plain `docker run`:
+harness does the same with plain `docker run`, plus a `<name>-pod` container
+that only holds the network namespace, so the namespace outlives the main
+container the way a Container Apps pod's does:
 
 | Role | SQLite track (`sqliteless-sqlite`) | Postgres track (`sqliteless-pg`) |
 | --- | --- | --- |
 | init | `warden sqlite-init`: lease, Litestream restore, prime Litestream | `warden pg-init`: lease, `wal-g backup-fetch`, recovery config |
-| main | quicSQL (Hrana + JSON over HTTP, port 7775) | postgres 17, `archive_command = wal-g wal-push %p` |
+| main | quicSQL (Hrana + JSON over HTTP, port 7775) | `warden pg-wrap` running postgres 17, `archive_command = wal-g wal-push %p` |
 | sidecar | `warden sqlite-run`: lease, Litestream to Blob, write gate | `warden pg-run`: lease, base backups, read-only fence |
 
 Both share `warden/lease`: an Azure blob lease per database. A new replica
 **breaks** the lease to ask for a handoff; the old one fences writes, syncs,
 records its position in `<prefix>/lease.handoff.json`, and releases.
+
+A stop sends SIGTERM to every container of the replica at once, so the main
+process must not finish before the sidecar has handed over:
+
+- SQLite: the gate is a child process holding `BEGIN IMMEDIATE`; it stays until
+  no other process has the database open, so quicSQL cannot commit a queued
+  write after the handoff position.
+- Postgres: `warden pg-wrap` is the main container's PID 1. On SIGTERM it waits
+  for the sidecar's `.warden-released` marker (up to `WARDEN_STOP_WAIT`, 50 s)
+  before it asks Postgres for a fast shutdown, so the fence, the WAL switch and
+  the archive wait still have a server to talk to.
 
 ## Run it
 

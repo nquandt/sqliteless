@@ -40,7 +40,7 @@ else
                wal-g backup-push /var/lib/postgresql/pgdata >/dev/null 2>&1; }
 fi
 
-record() { local r=$1; [ "$TRACK" = pg ] && r="${r%}},\"archive_timeout_s\":$ARCHIVE_TIMEOUT}"; echo "$r" | tee -a "results/$TRACK.jsonl"; }
+record() { local r=$1; [ "$TRACK" = pg ] && r="${r%\}},\"archive_timeout_s\":$ARCHIVE_TIMEOUT}"; echo "$r" | tee -a "results/$TRACK.jsonl"; }
 cleanup() { replica_rm ra; replica_rm rb; }
 
 start_writer() { # PORT

@@ -2,13 +2,14 @@
 // sure only one replica writes it.
 //
 //	warden sqlite-init | sqlite-run
-//	warden pg-init     | pg-run
+//	warden pg-init     | pg-run | pg-wrap <postgres command...>
 //
 // Configuration comes from environment variables (see envConfig).
 package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -46,7 +47,7 @@ const (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: warden sqlite-init|sqlite-run|pg-init|pg-run")
+		fmt.Fprintln(os.Stderr, "usage: warden sqlite-init|sqlite-run|pg-init|pg-run|pg-wrap")
 		os.Exit(2)
 	}
 	owner := env("WARDEN_OWNER", hostname())
@@ -88,7 +89,7 @@ func main() {
 		} else {
 			err = sqlitetrack.Run(ctx, c)
 		}
-	case "pg-init", "pg-run":
+	case "pg-init", "pg-run", "pg-wrap":
 		c := pgtrack.Config{
 			PGData:      env("PGDATA", "/var/lib/postgresql/data"),
 			PGConn:      env("WARDEN_PG", "postgres://postgres:postgres@127.0.0.1:5432/postgres?sslmode=disable"),
@@ -102,7 +103,13 @@ func main() {
 			HealthAddr:  env("WARDEN_HEALTH_ADDR", ":7790"),
 			Log:         log,
 		}
-		if os.Args[1] == "pg-init" {
+		if os.Args[1] == "pg-wrap" {
+			if len(os.Args) < 3 {
+				err = errors.New("usage: warden pg-wrap <postgres command...>")
+			} else {
+				err = pgtrack.Wrap(c, dur("WARDEN_STOP_WAIT", 50*time.Second), os.Args[2:])
+			}
+		} else if os.Args[1] == "pg-init" {
 			err = pgtrack.Init(ctx, c)
 		} else {
 			err = pgtrack.Run(ctx, c)

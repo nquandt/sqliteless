@@ -366,8 +366,10 @@ func Run(ctx context.Context, c Config) error {
 		mux := http.NewServeMux()
 		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 			pos, _ := db.Pos()
+			rpos := db.Replica.Pos()
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"state": getState(), "gate_closed": g.IsClosed(), "txid": pos.TXID.String(), "owner": c.Owner,
+				"state": getState(), "gate_closed": g.IsClosed(), "txid": pos.TXID.String(),
+				"replica_txid": rpos.TXID.String(), "owner": c.Owner,
 			})
 		})
 		go http.ListenAndServe(c.HealthAddr, mux)

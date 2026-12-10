@@ -48,6 +48,13 @@ wait_until() { # timeout-seconds command...
   done
 }
 
+# A replica is a pod: one network namespace that outlives its containers, as in
+# Container Apps. Without it the sidecar loses the network the moment the app
+# container exits, and its final upload fails.
+pod_up() { # NAME HOSTPORT CONTAINERPORT
+  docker run -d --name "$1-pod" --network $NET -p "$2:$3" sqliteless-sqlite sleep 2147483647 >/dev/null
+}
+
 # ---------- SQLite track (quicSQL + warden + Litestream) ----------
 
 sqlite_q() { # HOSTPORT SQL
@@ -59,12 +66,13 @@ sqlite_up() { # NAME HOSTPORT
   docker volume create "vol-$n" >/dev/null
   # shellcheck disable=SC2046
   docker run --rm --name "$n-init" --network $NET -v "vol-$n:/data" $(common_env "$n") \
-    -e WARDEN_PREFIX="db/$RUN/app" sqliteless-sqlite warden sqlite-init 2> "$OUT/$n-init.log" || {
-      log "$n init failed"; tail -5 "$OUT/$n-init.log" >&2; return 1; }
+    -e WARDEN_PREFIX="db/$RUN/app" sqliteless-sqlite warden sqlite-init 2> "$OUT/$RUN-$n-init.log" || {
+      log "$n init failed"; tail -5 "$OUT/$RUN-$n-init.log" >&2; return 1; }
   local t_init; t_init=$(now_ms)
-  docker run -d --name "$n" --network $NET -p "$port:7775" -v "vol-$n:/data" sqliteless-sqlite >/dev/null
+  pod_up "$n" "$port" 7775
+  docker run -d --name "$n" --network "container:$n-pod" -v "vol-$n:/data" sqliteless-sqlite >/dev/null
   # shellcheck disable=SC2046
-  docker run -d --name "$n-warden" --network "container:$n" -v "vol-$n:/data" $(common_env "$n") \
+  docker run -d --name "$n-warden" --network "container:$n-pod" -v "vol-$n:/data" $(common_env "$n") \
     -e WARDEN_PREFIX="db/$RUN/app" sqliteless-sqlite warden sqlite-run >/dev/null
   wait_until 60 sqlite_q "$port" "SELECT 1" || { log "$n never served"; return 1; }
   local t_ready; t_ready=$(now_ms)
@@ -92,16 +100,18 @@ pg_up() { # NAME HOSTPORT
   docker volume create "vol-$n" >/dev/null
   # shellcheck disable=SC2046
   docker run --rm --name "$n-init" --network $NET -v "vol-$n:/var/lib/postgresql" $(pg_env "$n") \
-    sqliteless-pg warden pg-init 2> "$OUT/$n-init.log" || {
-      log "$n init failed"; tail -5 "$OUT/$n-init.log" >&2; return 1; }
+    sqliteless-pg warden pg-init 2> "$OUT/$RUN-$n-init.log" || {
+      log "$n init failed"; tail -5 "$OUT/$RUN-$n-init.log" >&2; return 1; }
   local t_init; t_init=$(now_ms)
+  pod_up "$n" "$port" 5432
   # shellcheck disable=SC2046
-  docker run -d --name "$n" --network $NET -p "$port:5432" -v "vol-$n:/var/lib/postgresql" $(pg_env "$n") \
-    -e POSTGRES_PASSWORD=postgres sqliteless-pg postgres \
+  docker run -d --name "$n" --network "container:$n-pod" -v "vol-$n:/var/lib/postgresql" $(pg_env "$n") \
+    -e POSTGRES_PASSWORD=postgres --entrypoint warden sqliteless-pg \
+    pg-wrap docker-entrypoint.sh postgres \
     -c wal_level=replica -c archive_mode=on -c "archive_command=wal-g wal-push %p" \
     -c archive_timeout="$ARCHIVE_TIMEOUT" -c listen_addresses='*' >/dev/null
   # shellcheck disable=SC2046
-  docker run -d --name "$n-warden" --network "container:$n" -v "vol-$n:/var/lib/postgresql" $(pg_env "$n") \
+  docker run -d --name "$n-warden" --network "container:$n-pod" -v "vol-$n:/var/lib/postgresql" $(pg_env "$n") \
     sqliteless-pg warden pg-run >/dev/null
   wait_until 300 pg_writable "$port" || { log "$n never became writable"; return 1; }
   local t_ready; t_ready=$(now_ms)
@@ -117,12 +127,13 @@ replica_stop() { # NAME   (SIGTERM to main and sidecar at the same time, like a 
   wait "$p1" "$p2"
 }
 replica_kill() { docker kill -s KILL "$1-warden" "$1" >/dev/null 2>&1; }
-replica_logs() { # NAME
-  docker logs "$1" > "$OUT/$1-main.log" 2>&1
-  docker logs "$1-warden" > "$OUT/$1-warden.log" 2>&1
+replica_logs() { # NAME   (per run, so a later cleanup never overwrites them)
+  docker inspect "$1" >/dev/null 2>&1 || return 0
+  docker logs "$1" > "$OUT/$RUN-$1-main.log" 2>&1
+  docker logs "$1-warden" > "$OUT/$RUN-$1-warden.log" 2>&1
 }
 replica_rm() {
   replica_logs "$1" 2>/dev/null
-  docker rm -f "$1-init" "$1-warden" "$1" >/dev/null 2>&1
+  docker rm -f "$1-init" "$1-warden" "$1" "$1-pod" >/dev/null 2>&1
   docker volume rm "vol-$1" >/dev/null 2>&1 || true
 }

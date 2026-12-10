@@ -22,9 +22,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -48,6 +50,13 @@ type Config struct {
 
 func (c Config) leaseIDPath() string {
 	return filepath.Join(filepath.Dir(c.PGData), ".warden-lease-id")
+}
+
+// releasedPath is written by run once the server is fenced and archived and the
+// lease released (or once that failed). Wrap waits for it before it stops
+// Postgres, so a SIGTERM to the whole replica cannot stop Postgres first.
+func (c Config) releasedPath() string {
+	return filepath.Join(filepath.Dir(c.PGData), ".warden-released")
 }
 
 func (c Config) leaseClient() (*lease.Client, error) {
@@ -136,6 +145,7 @@ func Init(ctx context.Context, c Config) error {
 	if err := exec.CommandContext(ctx, "chown", "-R", "postgres:postgres", filepath.Dir(c.PGData)).Run(); err != nil {
 		return fmt.Errorf("chown: %w", err)
 	}
+	_ = os.Remove(c.releasedPath())
 	if err := os.WriteFile(c.leaseIDPath(), []byte(held.ID), 0o644); err != nil {
 		return err
 	}
@@ -243,36 +253,45 @@ func Run(ctx context.Context, c Config) error {
 		}
 	}()
 
-	handOver := func(reason string) error {
+	// handOver always ends with the lease released and the released marker
+	// written: a failed fence or archive wait gives a handoff marked not
+	// clean, and the next owner recovers from what reached the archive.
+	handOver := func(reason string) (err error) {
 		t0 := time.Now()
 		setState("draining:" + reason)
 		cctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		defer cancel()
+		var lsn, seg string
+		var fenceMS int64
+		defer func() {
+			if werr := lc.WriteHandoff(cctx, lease.Handoff{Owner: c.Owner, Position: lsn, At: time.Now(), Clean: err == nil}); werr != nil {
+				c.Log.Error("write handoff", "err", werr)
+			}
+			stopKeep()
+			if rerr := held.Release(cctx); rerr != nil {
+				c.Log.Warn("release", "err", rerr)
+			}
+			_ = os.WriteFile(c.releasedPath(), []byte(reason), 0o644)
+			if err != nil {
+				setState("failed")
+				c.Log.Error("handed over (not clean)", "reason", reason, "err", err, "total_ms", time.Since(t0).Milliseconds())
+				return
+			}
+			setState("handed-over")
+			c.Log.Info("handed over", "reason", reason, "lsn", lsn, "segment", seg,
+				"fence_ms", fenceMS, "total_ms", time.Since(t0).Milliseconds())
+		}()
 		if err := fence(cctx, db); err != nil {
 			c.Log.Error("fence", "err", err)
 		}
-		fenceMS := time.Since(t0).Milliseconds()
-		var lsn, seg string
-		// pg_switch_wal returns the end of the segment it just closed;
-		// pg_walfile_name of that position names the closed segment.
-		if err := db.QueryRowContext(cctx, "SELECT l::text, pg_walfile_name(l) FROM pg_switch_wal() AS l").Scan(&lsn, &seg); err != nil {
+		fenceMS = time.Since(t0).Milliseconds()
+		// pg_switch_wal returns the end of the switch record, or, when there
+		// was nothing to switch, the start of the (empty) current segment. The
+		// byte before it is the last one that must reach the archive.
+		if err := db.QueryRowContext(cctx, "SELECT l::text, pg_walfile_name(l - 1) FROM pg_switch_wal() AS l").Scan(&lsn, &seg); err != nil {
 			return fmt.Errorf("switch wal: %w", err)
 		}
-		if err := waitArchived(cctx, db, seg); err != nil {
-			setState("failed")
-			return err
-		}
-		if err := lc.WriteHandoff(cctx, lease.Handoff{Owner: c.Owner, Position: lsn, At: time.Now(), Clean: true}); err != nil {
-			c.Log.Error("write handoff", "err", err)
-		}
-		stopKeep()
-		if err := held.Release(cctx); err != nil {
-			c.Log.Warn("release", "err", err)
-		}
-		setState("handed-over")
-		c.Log.Info("handed over", "reason", reason, "lsn", lsn, "segment", seg,
-			"fence_ms", fenceMS, "total_ms", time.Since(t0).Milliseconds())
-		return nil
+		return waitArchived(cctx, db, seg)
 	}
 
 	select {
@@ -330,5 +349,44 @@ func waitArchived(ctx context.Context, db *sql.DB, seg string) error {
 			return fmt.Errorf("segment %s not archived: %w", seg, ctx.Err())
 		case <-time.After(200 * time.Millisecond):
 		}
+	}
+}
+
+// Wrap runs Postgres (args, e.g. the image's entrypoint and "postgres ...") as
+// a child and stands in for it as the container's main process. On SIGTERM or
+// SIGINT it waits for run's released marker, up to wait, and only then asks
+// Postgres for a fast shutdown. Postgres keeps serving the sidecar's fence,
+// WAL switch and archive wait while the replica is stopping.
+func Wrap(c Config, wait time.Duration, args []string) error {
+	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true} // signals reach only us
+	sigs := make(chan os.Signal, 2)
+	signal.Notify(sigs, syscall.SIGTERM, syscall.SIGINT)
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		return err
+	case sig := <-sigs:
+		t0 := time.Now()
+		c.Log.Info("stop requested; waiting for the sidecar to hand over", "signal", sig.String())
+		for time.Since(t0) < wait {
+			if _, err := os.Stat(c.releasedPath()); err == nil {
+				break
+			}
+			select {
+			case err := <-done:
+				return err
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+		_, err := os.Stat(c.releasedPath())
+		c.Log.Info("stopping postgres", "released", err == nil, "waited_ms", time.Since(t0).Milliseconds())
+		_ = cmd.Process.Signal(syscall.SIGINT)
+		return <-done
 	}
 }
