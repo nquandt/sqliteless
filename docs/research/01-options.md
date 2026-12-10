@@ -44,23 +44,6 @@ Single writer is enforced with a **blob lease** (an exclusive lock on a blob,
 rely on "max replicas = 1" alone: a deploy, a restart or a platform move can
 briefly give you two.
 
-## Baseline to beat: Azure's own free SQL
-
-Before building anything, note what is already free. This is the real
-competitor.
-
-| Option | Fixed price | Free amount | Catch |
-| --- | --- | --- | --- |
-| **Azure SQL Database free offer** (serverless GP) | $0 | 100,000 vCore-seconds, 32 GB data, 32 GB backup per database per month; up to 10 free databases per subscription | Auto-pause resume takes seconds to about a minute. On quota hit it pauses until the 1st, or bills you. T-SQL, not SQLite. 10 databases per subscription caps the "one DB per project" model. |
-| Cosmos DB free tier | $0 | 1000 RU/s and 25 GB | One per subscription, provisioned (not serverless), NoSQL not SQL. |
-| Postgres Flexible Server B1ms | about $12/month compute + storage | none | Always on unless stopped by hand. |
-| Table Storage | none | none | Key-value, no SQL. |
-
-If you need 10 or fewer databases and T-SQL is fine, the Azure SQL free offer
-is cheaper than anything below, because it costs nothing at all. The rest of
-this doc is worth it when you want **SQLite semantics, more than 10 databases,
-no monthly quota cliff, or an embedded/edge copy of the same data.**
-
 ## The building blocks
 
 ### Compute (the "front")
@@ -214,7 +197,6 @@ clients write the same database at the same time: they queue on the lease.
 
 | | Fixed $/mo | Cold start | SQL dialect | Write durability | Many DBs | Build effort |
 | --- | --- | --- | --- | --- | --- | --- |
-| Azure SQL free offer | 0 | seconds to ~1 min resume | T-SQL | full | max 10 free | none |
 | A. ACA per project + Litestream | 0 | seconds | SQLite | ~1 s loss window (or sync per commit) | one app each | low |
 | B. Shared ACA front + Litestream + VFS reads | 0 | seconds; reads: none | SQLite | same | yes | medium |
 | C. Flex + whole file | 0 | 1–few s | SQLite | per commit upload | yes | low |
@@ -238,22 +220,19 @@ Build **B**, in this order:
 5. Retention like the registry: snapshot every N hours, keep LTX for 2 days,
    blob soft delete 2 days, lifecycle rule to delete old versions.
 
-Then measure one month against the Azure SQL free offer.
+Then measure one month of real cost (GB stored, write operations, compute seconds).
 
 ## Decisions for you
 
-1. **Is T-SQL on the Azure SQL free offer acceptable for some projects?** If
-   yes, the SQLite path is only for the projects past 10, or those that need
-   SQLite.
-2. **Runtime for the front:** Bun (`bun:sqlite`, small, fast start), Go
+1. **Runtime for the front:** Bun (`bun:sqlite`, small, fast start), Go
    (`modernc.org/sqlite` or `mattn`, single static binary, smallest image), or
    .NET. Go gives the smallest image and fastest cold start; Bun is the
    quickest to write.
-3. **Durability:** async Litestream (fast, ~1 s loss window on crash) or wait
+2. **Durability:** async Litestream (fast, ~1 s loss window on crash) or wait
    for the upload before each commit returns (no loss, +20–50 ms per write)?
-4. **Wire protocol:** our own small JSON API first, or Hrana from day one for
+3. **Wire protocol:** our own small JSON API first, or Hrana from day one for
    libSQL client compatibility?
-5. **IaC:** Bicep only, or Bicep plus Terraform?
+4. **IaC:** Bicep only, or Bicep plus Terraform?
 
 ## To verify before building
 
@@ -268,8 +247,6 @@ Then measure one month against the Azure SQL free offer.
 
 ## Sources
 
-- [Azure SQL Database free offer](https://learn.microsoft.com/azure/azure-sql/database/free-offer) and [FAQ](https://learn.microsoft.com/en-us/azure/azure-sql/database/free-offer-faq)
-- [Cosmos DB free tier](https://learn.microsoft.com/azure/cosmos-db/free-tier)
 - [Container Apps billing](https://learn.microsoft.com/en-us/azure/container-apps/billing), [idle usage](https://techcommunity.microsoft.com/blog/appsonazureblog/understanding-idle-usage-in-azure-container-apps/4419197), [cold start](https://learn.microsoft.com/azure/container-apps/cold-start), [Express overview](https://learn.microsoft.com/azure/container-apps/express-overview)
 - [Functions Flex Consumption](https://learn.microsoft.com/azure/azure-functions/flex-consumption-plan), [cost estimates](https://learn.microsoft.com/en-us/azure/azure-functions/functions-consumption-costs), [file access options](https://learn.microsoft.com/azure/azure-functions/concept-file-access-options)
 - [Preventing file locks on Container Apps](https://azureossd.github.io/2024/05/16/Preventing-File-Locks-Azure-Container-Apps), [SQLite on Azure Files SMB](https://dev.to/argha_dev/sqlite-on-azure-files-smb-a-debugging-story-with-a-humbling-ending-1p93)
@@ -278,4 +255,3 @@ Then measure one month against the Azure SQL free offer.
 - [Litestream Azure guide](https://litestream.io/guides/azure), [Litestream VFS](https://litestream.io/guides/vfs/)
 - [Cloud Backed SQLite](https://sqlite.org/cloudsqlite), [sqlite-objs](https://docs.rs/sqlite-objs)
 - [libSQL / sqld](https://github.com/tursodatabase/libsql), [Turso on libSQL vs the rewrite](https://docs.turso.tech/libsql)
-- [Postgres B1ms price (third party)](https://www.bytebase.com/dbcost/azure-flexible/instance/B1ms/)
