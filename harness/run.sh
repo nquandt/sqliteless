@@ -1,0 +1,125 @@
+#!/usr/bin/env bash
+# Scenario runner. Results go to harness/results/<track>.jsonl.
+#
+#   ./run.sh <sqlite|pg> coldstart <MB>   seed MB, stop A, time B's cold start
+#   ./run.sh <sqlite|pg> rollout          writes under load while B takes over from A
+#   ./run.sh <sqlite|pg> crash            SIGKILL A under load, B takes over
+#   ./run.sh <sqlite|pg> all              rollout, crash, coldstart 10/100/1000
+set -uo pipefail
+cd "$(dirname "$0")"
+TRACK=$1; SCEN=$2; ARG=${3:-}
+export OUT=${OUT:-$PWD/results/logs}
+mkdir -p "$OUT" results
+# shellcheck source=lib.sh
+source ./lib.sh
+azurite_up
+
+if [ "$TRACK" = sqlite ]; then
+  PA=17775; PB=27775
+  up() { sqlite_up "$@"; }
+  q() { sqlite_q "$@"; }
+  url() { echo "http://127.0.0.1:$1/app/"; }
+  schema() { q "$1" "CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, at TEXT)" >/dev/null &&
+             q "$1" "CREATE TABLE IF NOT EXISTS pad(id INTEGER PRIMARY KEY, b BLOB)" >/dev/null; }
+  seed_chunk() { # PORT FROM TO   (4000 random bytes a row: does not compress)
+    q "$1" "WITH RECURSIVE c(x) AS (SELECT $2 UNION ALL SELECT x+1 FROM c WHERE x < $3) INSERT INTO pad SELECT x, randomblob(4000) FROM c" >/dev/null; }
+  count() { q "$1" "SELECT count(*) FROM $2" | sed -E 's/.*"rows":\[\[([0-9]+)\]\].*/\1/'; }
+  settle() { sleep 3; }
+else
+  PA=15432; PB=25432
+  up() { pg_up "$@"; }
+  q() { pg_q "$@"; }
+  url() { pg_url "$1"; }
+  schema() { q "$1" "CREATE TABLE IF NOT EXISTS t(id bigint PRIMARY KEY, at text); CREATE TABLE IF NOT EXISTS pad(id bigint PRIMARY KEY, b bytea)" >/dev/null; }
+  seed_chunk() {
+    q "$1" "INSERT INTO pad SELECT g, decode(string_agg(md5(random()::text || g::text || i::text), ''), 'hex')
+            FROM generate_series($2, $3) g, generate_series(1, 250) i GROUP BY g" >/dev/null; }
+  count() { q "$1" "SELECT count(*) FROM $2"; }
+  # A fresh base backup so the restore is backup + a short WAL replay.
+  settle() { docker exec -e PGHOST=127.0.0.1 -e PGUSER=postgres -e PGPASSWORD=postgres ra \
+               wal-g backup-push /var/lib/postgresql/pgdata >/dev/null 2>&1; }
+fi
+
+record() { local r=$1; [ "$TRACK" = pg ] && r="${r%}},\"archive_timeout_s\":$ARCHIVE_TIMEOUT}"; echo "$r" | tee -a "results/$TRACK.jsonl"; }
+cleanup() { replica_rm ra; replica_rm rb; }
+
+start_writer() { # PORT
+  url "$1" > "$OUT/target"
+  node driver/writer.mjs "$TRACK" "$OUT/target" "$OUT/$RUN-writer" 20 > /dev/null 2>&1 &
+  WRITER=$!
+}
+stop_writer() { kill -TERM "$WRITER"; wait "$WRITER" 2>/dev/null; }
+
+scen_rollout() {
+  export RUN="$TRACK-rollout-$(date +%s)"
+  cleanup
+  up ra $PA >/dev/null || return 1
+  schema $PA
+  start_writer $PA
+  sleep 5
+  local t0 b; t0=$(now_ms)
+  b=$(up rb $PB) || { stop_writer; return 1; }
+  local t_b; t_b=$(now_ms)
+  url $PB > "$OUT/target"              # ingress moves traffic to the healthy new replica
+  replica_stop ra                      # ...then the old replica gets SIGTERM
+  local t_stop; t_stop=$(now_ms)
+  sleep 5
+  local w v; stop_writer; w=$(cat "$OUT/$RUN-writer.json")
+  v=$(node driver/verify.mjs "$TRACK" "$(url $PB)" "$OUT/$RUN-writer.acks")
+  replica_logs ra; replica_logs rb
+  record "{\"track\":\"$TRACK\",\"scenario\":\"rollout\",\"b\":$b,\"takeover_ms\":$((t_b - t0)),\"a_stop_ms\":$((t_stop - t_b)),\"writer\":$w,\"verify\":$v}"
+  [ -n "${KEEP:-}" ] || cleanup
+}
+
+scen_crash() {
+  export RUN="$TRACK-crash-$(date +%s)"
+  cleanup
+  up ra $PA >/dev/null || return 1
+  schema $PA
+  start_writer $PA
+  sleep 5
+  replica_kill ra
+  local t0 b; t0=$(now_ms)
+  b=$(up rb $PB) || { stop_writer; return 1; }
+  local t_b; t_b=$(now_ms)
+  url $PB > "$OUT/target"
+  sleep 5
+  local w v; stop_writer; w=$(cat "$OUT/$RUN-writer.json")
+  v=$(node driver/verify.mjs "$TRACK" "$(url $PB)" "$OUT/$RUN-writer.acks")
+  replica_logs rb
+  record "{\"track\":\"$TRACK\",\"scenario\":\"crash\",\"b\":$b,\"recovery_ms\":$((t_b - t0)),\"writer\":$w,\"verify\":$v}"
+  cleanup
+}
+
+scen_coldstart() { # MB
+  local mb=$1 rows=$(( $1 * 1024 * 1024 / 4000 )) chunk=6000 i=1
+  export RUN="$TRACK-cold$mb-$(date +%s)"
+  cleanup
+  up ra $PA >/dev/null || return 1
+  schema $PA
+  local t_seed; t_seed=$(now_ms)
+  while [ $i -le $rows ]; do
+    local to=$(( i + chunk - 1 )); [ $to -gt $rows ] && to=$rows
+    seed_chunk $PA $i $to || { log "seed failed at $i"; return 1; }
+    i=$(( to + 1 ))
+  done
+  local seed_ms=$(( $(now_ms) - t_seed ))
+  settle
+  replica_stop ra                      # graceful: final sync, handoff, release
+  local b; b=$(up rb $PB) || return 1
+  local n; n=$(count $PB pad)
+  local vol; vol=$(docker run --rm -v vol-rb:/v sqliteless-sqlite du -sm /v 2>/dev/null | cut -f1)
+  replica_logs ra; replica_logs rb
+  record "{\"track\":\"$TRACK\",\"scenario\":\"coldstart\",\"mb\":$mb,\"rows\":$rows,\"rows_restored\":${n:-0},\"seed_ms\":$seed_ms,\"disk_mb\":${vol:-0},\"b\":$b}"
+  cleanup
+}
+
+case "$SCEN" in
+  rollout) scen_rollout ;;
+  crash) scen_crash ;;
+  coldstart) scen_coldstart "$ARG" ;;
+  all)
+    scen_rollout; scen_crash
+    for mb in 10 100 1000; do scen_coldstart $mb; done ;;
+  *) echo "unknown scenario $SCEN" >&2; exit 2 ;;
+esac

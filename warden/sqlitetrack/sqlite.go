@@ -1,0 +1,447 @@
+// Package sqlitetrack runs one SQLite database file with Litestream to Azure
+// Blob, under the single-writer lease.
+//
+//	init: take the lease (breaking it if held), restore the file, hand the
+//	      lease ID to the sidecar through the shared volume.
+//	run:  keep the lease, replicate, and own the write gate. On a handoff
+//	      request or SIGTERM: close the gate, final sync, record the TXID,
+//	      release the lease.
+package sqlitetrack
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/benbjohnson/litestream"
+	"github.com/benbjohnson/litestream/abs"
+	"github.com/superfly/ltx"
+	_ "modernc.org/sqlite"
+
+	"github.com/nquandt/sqliteless/warden/lease"
+)
+
+// Config is shared by init and run.
+type Config struct {
+	DBPath       string // /data/app.db
+	Account      string // storage account name
+	AccountKey   string
+	Endpoint     string // blob endpoint, for Azurite http://azurite:10000/devstoreaccount1
+	ConnString   string // same account, for the lease client
+	Container    string
+	Prefix       string // db/<project>/<name>
+	Owner        string // replica name, for logs and handoff
+	LeaseTTL     time.Duration
+	LeaseRenew   time.Duration
+	SyncInterval time.Duration
+	HealthAddr   string        // :7790
+	DrainWait    time.Duration // how long to hold the gate for the app to exit
+	Log          *slog.Logger
+}
+
+func (c Config) leaseIDPath() string {
+	return filepath.Join(filepath.Dir(c.DBPath), ".warden-lease-id")
+}
+
+func (c Config) leaseClient() (*lease.Client, error) {
+	return lease.New(c.ConnString, lease.Config{
+		Container: c.Container,
+		Blob:      c.Prefix + "/lease",
+		Duration:  c.LeaseTTL,
+		Renew:     c.LeaseRenew,
+	}, c.Log)
+}
+
+func (c Config) replicaClient() *abs.ReplicaClient {
+	rc := abs.NewReplicaClient()
+	rc.AccountName = c.Account
+	rc.AccountKey = c.AccountKey
+	rc.Endpoint = c.Endpoint
+	rc.Bucket = c.Container
+	rc.Path = c.Prefix + "/ltx"
+	return rc
+}
+
+func (c Config) newDB() *litestream.DB {
+	db := litestream.NewDB(c.DBPath)
+	db.Replica = litestream.NewReplicaWithClient(db, c.replicaClient())
+	if c.SyncInterval > 0 {
+		db.Replica.SyncInterval = c.SyncInterval
+	}
+	return db
+}
+
+// Init takes the lease and restores the database. It is the init container.
+func Init(ctx context.Context, c Config) error {
+	start := time.Now()
+	lc, err := c.leaseClient()
+	if err != nil {
+		return err
+	}
+	if err := lc.Ensure(ctx); err != nil {
+		return err
+	}
+	held, err := lc.Acquire(ctx, lease.NewID(), true, 2*c.LeaseTTL+30*time.Second)
+	if err != nil {
+		return err
+	}
+	leaseAt := time.Since(start)
+
+	ho, err := lc.ReadHandoff(ctx)
+	if err != nil {
+		return fmt.Errorf("read handoff: %w", err)
+	}
+
+	// A fresh replica has an empty volume; clear anything stale anyway, so the
+	// file always comes from Blob.
+	for _, p := range []string{c.DBPath, c.DBPath + "-wal", c.DBPath + "-shm"} {
+		_ = os.Remove(p)
+	}
+	_ = os.RemoveAll(filepath.Join(filepath.Dir(c.DBPath), "."+filepath.Base(c.DBPath)+"-litestream"))
+	if err := os.MkdirAll(filepath.Dir(c.DBPath), 0o755); err != nil {
+		return err
+	}
+
+	rc := c.replicaClient()
+	if err := rc.Init(ctx); err != nil {
+		return fmt.Errorf("replica client: %w", err)
+	}
+	db := litestream.NewDB(c.DBPath)
+	db.Replica = litestream.NewReplicaWithClient(db, rc)
+	opt := litestream.NewRestoreOptions()
+	opt.OutputPath = c.DBPath
+	opt.Parallelism = 8
+	restoreStart := time.Now()
+	txid, err := db.Replica.RestoreWithTXID(ctx, opt)
+	restored := true
+	switch {
+	case err == nil:
+	case errors.Is(err, litestream.ErrTxNotAvailable) || errors.Is(err, litestream.ErrNoSnapshots):
+		restored = false
+		if ho != nil && ho.Position != "" && ho.Position != "0" {
+			return fmt.Errorf("no backup found, but a handoff at TXID %s exists: refusing to start empty", ho.Position)
+		}
+	default:
+		return fmt.Errorf("restore: %w", err)
+	}
+	restoreTook := time.Since(restoreStart)
+
+	if restored && ho != nil && ho.Position != "" {
+		want, err := ltx.ParseTXID(ho.Position)
+		if err == nil && txid < want {
+			return fmt.Errorf("restored TXID %s is behind handoff TXID %s", txid, want)
+		}
+	}
+
+	// WAL mode for the app and for Litestream.
+	sdb, err := sql.Open("sqlite", c.DBPath)
+	if err != nil {
+		return err
+	}
+	if _, err := sdb.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
+		sdb.Close()
+		return err
+	}
+	sdb.Close()
+
+	// Prime Litestream's local state (its position and L0 file) against the
+	// restored file now, before the app can write. Otherwise the sidecar's
+	// Litestream starts with no local state, decides the file is "behind the
+	// replica", resets its position to the replica's, and skips any WAL
+	// frames the app wrote in between: acknowledged writes are lost.
+	primeStart := time.Now()
+	pdb := c.newDB()
+	pdb.MonitorInterval = 0
+	pdb.Replica.MonitorEnabled = false
+	pstore := litestream.NewStore([]*litestream.DB{pdb}, litestream.DefaultCompactionLevels)
+	pstore.CompactionMonitorEnabled = false
+	pstore.L0RetentionCheckInterval = 0
+	if err := pstore.Open(ctx); err != nil {
+		return fmt.Errorf("prime litestream: %w", err)
+	}
+	if err := pdb.SyncAndWait(ctx); err != nil {
+		return fmt.Errorf("prime litestream sync: %w", err)
+	}
+	ppos, _ := pdb.Pos()
+	if err := pstore.Close(ctx); err != nil {
+		return fmt.Errorf("prime litestream close: %w", err)
+	}
+	c.Log.Info("litestream primed", "txid", ppos.TXID.String(), "ms", time.Since(primeStart).Milliseconds())
+
+	if err := os.WriteFile(c.leaseIDPath(), []byte(held.ID), 0o600); err != nil {
+		return err
+	}
+	var size int64
+	if fi, err := os.Stat(c.DBPath); err == nil {
+		size = fi.Size()
+	}
+	c.Log.Info("init done",
+		"restored", restored, "txid", txid.String(), "bytes", size,
+		"lease_wait_ms", leaseAt.Milliseconds(), "restore_ms", restoreTook.Milliseconds(),
+		"total_ms", time.Since(start).Milliseconds(), "handoff", ho)
+	return nil
+}
+
+// gate is a write lock on the database file. While it is closed the app's
+// writes wait on SQLITE_BUSY; reads keep working (WAL mode).
+//
+// The lock is held by a child process (warden sqlite-gate), not by this one.
+// POSIX advisory locks belong to the process, and closing *any* descriptor of
+// a file drops all of the process's locks on it. Litestream opens and closes
+// the database, WAL and -shm files in this process, which would silently
+// reopen an in-process gate.
+type gate struct {
+	mu    sync.Mutex
+	path  string
+	cmd   *exec.Cmd
+	stdin io.WriteCloser
+}
+
+func openGate(path string) (*gate, error) { return &gate{path: path}, nil }
+
+func (g *gate) Close(ctx context.Context) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.cmd != nil {
+		return nil
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(self, "sqlite-gate", g.path)
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	ready := make(chan error, 1)
+	go func() {
+		line, err := bufio.NewReader(stdout).ReadString('\n')
+		if err == nil && strings.TrimSpace(line) != "closed" {
+			err = fmt.Errorf("gate: %q", line)
+		}
+		ready <- err
+	}()
+	select {
+	case err := <-ready:
+		if err != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return fmt.Errorf("close gate: %w", err)
+		}
+	case <-ctx.Done():
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		return ctx.Err()
+	}
+	g.cmd, g.stdin = cmd, stdin
+	return nil
+}
+
+func (g *gate) IsClosed() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.cmd != nil
+}
+
+// HoldGate is the child process: take the write lock, report, and hold it.
+// When stdin closes (the sidecar is shutting down) it keeps holding the lock
+// until no other process has the database open, so an app that is still
+// draining requests can never commit after the handoff. Then it exits.
+func HoldGate(path string) error {
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(60000)")
+	if err != nil {
+		return err
+	}
+	db.SetMaxOpenConns(1)
+	conn, err := db.Conn(context.Background())
+	if err != nil {
+		return err
+	}
+	if _, err := conn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		return err
+	}
+	// A probe descriptor kept open for the life of the process: closing a
+	// descriptor would drop this process's POSIX locks on the file.
+	probe, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	fmt.Println("closed")
+	fmt.Fprintf(os.Stderr, "gate: closed at %s\n", time.Now().Format("15:04:05.000"))
+	_, _ = io.Copy(io.Discard, os.Stdin)
+	t0 := time.Now()
+	for othersOpen(probe) {
+		time.Sleep(100 * time.Millisecond)
+	}
+	fmt.Fprintf(os.Stderr, "gate: no other process has the database open after %s; exiting\n", time.Since(t0).Round(time.Millisecond))
+	return nil
+}
+
+// othersOpen reports whether another process holds SQLite's SHARED lock on
+// the database file. Every open WAL-mode connection holds it.
+func othersOpen(f *os.File) bool {
+	const pendingByte = 0x40000000
+	lk := syscall.Flock_t{Type: syscall.F_WRLCK, Whence: 0, Start: pendingByte + 2, Len: 510}
+	if err := syscall.FcntlFlock(f.Fd(), syscall.F_GETLK, &lk); err != nil {
+		return false
+	}
+	return lk.Type != syscall.F_UNLCK
+}
+
+// release asks the gate child to exit once the app is gone, and waits.
+func (g *gate) release(timeout time.Duration) {
+	g.mu.Lock()
+	cmd, stdin := g.cmd, g.stdin
+	g.mu.Unlock()
+	if cmd == nil {
+		return
+	}
+	_ = stdin.Close()
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		_ = cmd.Process.Kill()
+		<-done
+	}
+}
+
+// Run is the sidecar.
+func Run(ctx context.Context, c Config) error {
+	idb, err := os.ReadFile(c.leaseIDPath())
+	if err != nil {
+		return fmt.Errorf("no lease from init: %w", err)
+	}
+	lc, err := c.leaseClient()
+	if err != nil {
+		return err
+	}
+	held, err := lc.Adopt(string(idb))
+	if err != nil {
+		return err
+	}
+
+	db := c.newDB()
+	store := litestream.NewStore([]*litestream.DB{db}, litestream.DefaultCompactionLevels)
+	if err := store.Open(ctx); err != nil {
+		return fmt.Errorf("open litestream: %w", err)
+	}
+
+	g, err := openGate(c.DBPath)
+	if err != nil {
+		return err
+	}
+
+	var (
+		mu    sync.Mutex
+		state = "serving"
+	)
+	setState := func(s string) { mu.Lock(); state = s; mu.Unlock() }
+	getState := func() string { mu.Lock(); defer mu.Unlock(); return state }
+
+	if c.HealthAddr != "" {
+		mux := http.NewServeMux()
+		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+			pos, _ := db.Pos()
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"state": getState(), "gate_closed": g.IsClosed(), "txid": pos.TXID.String(), "owner": c.Owner,
+			})
+		})
+		go http.ListenAndServe(c.HealthAddr, mux)
+	}
+
+	events := make(chan lease.Event, 1)
+	kctx, stopKeep := context.WithCancel(ctx)
+	defer stopKeep()
+	go held.Keep(kctx, events)
+
+	// handOver fences, syncs, records the position, and releases.
+	handOver := func(reason string) error {
+		t0 := time.Now()
+		setState("draining:" + reason)
+		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := g.Close(cctx); err != nil {
+			c.Log.Error("gate", "err", err)
+		}
+		gateMS := time.Since(t0).Milliseconds()
+		c.Log.Info("handoff step", "step", "gate-closed", "ms", gateMS)
+		if err := db.SyncAndWait(cctx); err != nil {
+			c.Log.Error("final sync", "err", err)
+			setState("failed")
+			return err
+		}
+		pos, _ := db.Pos()
+		c.Log.Info("handoff step", "step", "synced", "txid", pos.TXID.String(), "ms", time.Since(t0).Milliseconds())
+		if err := store.Close(cctx); err != nil {
+			c.Log.Warn("close litestream", "err", err)
+		}
+		pos2, _ := db.Pos()
+		c.Log.Info("handoff step", "step", "litestream-closed", "txid", pos2.TXID.String(), "ms", time.Since(t0).Milliseconds())
+		if err := lc.WriteHandoff(cctx, lease.Handoff{Owner: c.Owner, Position: pos.TXID.String(), At: time.Now(), Clean: true}); err != nil {
+			c.Log.Error("write handoff", "err", err)
+		}
+		stopKeep()
+		if err := held.Release(cctx); err != nil {
+			c.Log.Warn("release", "err", err)
+		}
+		setState("handed-over")
+		c.Log.Info("handed over", "reason", reason, "txid", pos.TXID.String(),
+			"gate_ms", gateMS, "total_ms", time.Since(t0).Milliseconds())
+		return nil
+	}
+
+	select {
+	case ev := <-events:
+		switch ev {
+		case lease.HandoffRequested:
+			if err := handOver("lease-break"); err != nil {
+				return err
+			}
+			// Keep serving reads (gate stays closed) until the platform stops us,
+			// then hold the gate until the app has exited.
+			<-ctx.Done()
+			g.release(c.DrainWait)
+			return nil
+		case lease.Lost:
+			// Someone else may already be writing: no final sync, stop at once.
+			setState("lost")
+			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = g.Close(cctx)
+			cancel()
+			_ = db.Replica.Stop(true)
+			c.Log.Error("lease lost: gate closed, replication stopped")
+			<-ctx.Done()
+			g.release(c.DrainWait)
+			return errors.New("lease lost")
+		}
+	case <-ctx.Done():
+		err := handOver("sigterm")
+		g.release(c.DrainWait)
+		return err
+	}
+	return nil
+}
