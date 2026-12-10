@@ -51,8 +51,9 @@ Measured with the local harness (`harness/`, results in
 | cold start at `xsmall` (0.25 vCPU / 0.5 GiB, the default) | 1.3 s | 3.3 s | 24 s |
 | local disk used | 11 MB | 103 MB | 1027 MB |
 
-Rollout hand-over loses no acknowledged writes. A hard crash loses at most the
-last sync interval (about a second; 2-3 rows at 50 writes/s in the tests).
+Rollouts, scale-to-zero and restarts hand over and lose no acknowledged
+writes. Only a hard crash (a node failure) can lose the last second of writes;
+[why 1 s, and what it costs](docs/setup.md#durability-the-upload-interval-and-what-it-costs).
 
 ## What it's for
 
@@ -188,7 +189,7 @@ them:
 | `WARDEN_CONTAINER` | `sqliteless` | blob container |
 | `WARDEN_PREFIX` | `db/default/app` | blob prefix for this database |
 | `WARDEN_DB` | `/data/app.db` | local database path |
-| `WARDEN_SYNC_INTERVAL` | `1s` | replication interval (worst-case crash loss) |
+| `WARDEN_SYNC_INTERVAL` | `1s` | how often changes are uploaded to Blob: the most a hard crash can lose (handovers lose nothing); see [durability](docs/setup.md#durability-the-upload-interval-and-what-it-costs) |
 | `WARDEN_DRAIN_WAIT` | `50s` | how long a stop waits for the hand-over |
 | `WARDEN_LEASE_TTL` / `WARDEN_LEASE_RENEW` | `15s` / `2s` | blob lease timing |
 | `WARDEN_HEALTH_ADDR` | `:7790` | `/health` (liveness), `/ready` (serving and writable), `/status` (size, disk, memory) |

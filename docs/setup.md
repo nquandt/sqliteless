@@ -402,22 +402,61 @@ curl -s -H "Authorization: Bearer $TOKEN" "https://<app>/_sqliteless/status"
 To be told without looking, add a Log Analytics alert on
 `Log_s has "limits:"`.
 
-**Crash loss and the upload interval.** A crash that skips the handover (a
-node failure, a platform kill) loses the writes since the last upload to Blob:
-up to about a second (`WARDEN_SYNC_INTERVAL`, default `1s`), usually none at
-light write rates because there is nothing queued. A shorter interval shrinks
-that window but costs Blob writes when writes are continuous, about one upload
-per interval:
+### Durability: the upload interval, and what it costs
 
-| `WARDEN_SYNC_INTERVAL` | Uploads per hour of steady writing | Per 198 h month of steady writing |
+**How writes reach Blob.** A write is acknowledged as soon as SQLite commits
+it on the replica's local disk. warden then uploads the new changes to Blob in
+the background, once per `WARDEN_SYNC_INTERVAL` (default `1s`). It only
+uploads when something changed: a quiet second costs nothing.
+
+**When this matters, and when it doesn't.** Almost every way a replica stops
+goes through the handover: warden blocks new writes, uploads everything that is
+left, and only then lets the next replica start from it. That covers
+
+- deploying a new version (rollout),
+- scaling to zero after the cool-down,
+- warden's own restart when memory nears the limit,
+- an ordinary stop or restart of the container.
+
+None of these lose an acknowledged write, at any interval (measured: 0 lost
+in every rollout test).
+
+The interval only matters for a **hard crash** that skips the handover: the
+node under the replica fails, or the platform kills the container without
+notice. Then the writes since the last upload are lost: at most about one
+interval's worth, and usually none for a light app, because between its
+writes there is nothing waiting to upload. (Out-of-memory kills, the likeliest
+hard crash at small sizes, are headed off by the memory caps and watchdog
+above.) A replica that crashes like this comes back by itself after the lease
+expires (about 15 s), from the last upload.
+
+**What it costs.** Each upload is one Blob write operation, about $0.05 per
+10,000. Uploads happen at most once per interval, and only when something
+changed, so the cost depends on how *continuously* your app writes, not on how
+much:
+
+| How the app writes | Uploads in a month | Cost at `1s` |
 | --- | --- | --- |
-| `1s` (default) | 3,600 | about $3.60 |
-| `250ms` | 14,400 | about $14 |
-| `100ms` | 36,000 | about $36 |
+| A team's kanban board: ~3,500 writes a month, spread over the day | at most ~3,500 | about $0.02 |
+| Writes every few minutes, 9 hours a day | a few thousand | a few cents |
+| At least one write every second, 9 hours a day (198 h) | ~713,000 | about $3.60 |
 
-(Blob write operations at $0.05 per 10,000. Idle time and occasional writes
-cost the same at any interval, since there is only an upload when something
-changed.)
+Only the last row, an app that never stops writing (an agent logging every
+step, a job queue, telemetry), gets anywhere near dollars. Changing the
+interval changes that row:
+
+| `WARDEN_SYNC_INTERVAL` | Writes lost in a hard crash, at most | Steady writing, 198 h a month |
+| --- | --- | --- |
+| `250ms` | about 0.25 s | about $14 |
+| **`1s` (default)** | about 1 s | about $3.60 |
+| `5s` | about 5 s | about $0.70 |
+
+**Our recommendation: keep `1s`.** For most apps it costs cents, and the
+only thing a longer interval buys is a cheaper bill for a constant writer, in
+exchange for more loss in a rare event. If you run a constant writer and that
+trade suits you (a demo, a scratch database), set `WARDEN_SYNC_INTERVAL=5s`;
+if you need no loss even on a hard crash, a managed database with synchronous
+replication is the better tool.
 
 **Remove it.**
 

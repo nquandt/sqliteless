@@ -215,8 +215,9 @@ writes, which are small transaction costs.
   crash at small sizes, running out of memory, is guarded against: quicSQL's
   result, request and export caps and SQLite's heap limit are sized to the
   container, and warden hands over and restarts before the limit if memory
-  still climbs. Upload more often to shrink the window, at a cost in Blob
-  writes ([setup: sizes and limits](setup.md#sizes-and-limits)).
+  still climbs. The interval is a trade between that window and Blob
+  writes for apps that write constantly
+  ([setup: durability](setup.md#durability-the-upload-interval-and-what-it-costs)).
 - **Size up to a few GB**, bounded by the replica's ephemeral disk and the
   cold start (restore time grows with size). A cap per size (512 MiB at
   `xsmall`) makes a full database fail writes with a clear error rather than
