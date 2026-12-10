@@ -141,6 +141,24 @@ If a few GB doesn't fit on the Consumption disk, the options are a dedicated
 workload profile (fixed cost, so not scale to zero), the lazy-VFS route, or
 partitioning the database.
 
+## Same box locally, in the cloud, and for agents
+
+The app's only database setting is a file path (`DATABASE_PATH=/data/app.db`).
+It never knows about Blob, leases or Litestream. So the same app image runs
+three ways:
+
+| Mode | What runs | Use |
+| --- | --- | --- |
+| Plain local | app only, file on disk (or in-proc SQLite in tests) | everyday dev, tests, agents |
+| Local cloud-like | app + `warden` + Azurite in `docker compose` | test restore, handoff, gate |
+| Azure | app + `warden` (init + sidecar) in Container Apps | production |
+
+For an agent, standing up the stack is "start the app container with an
+empty volume": no database server, no migrations service, no credentials.
+To work against real data, one command copies a database down:
+`warden restore --from abs://.../acme/app --to ./data/app.db` (read-only SAS),
+and the agent works on its own copy with nothing to tear down.
+
 ## What warden needs to do (v1)
 
 - `warden init`: break or acquire the lease, restore, prepare the file
