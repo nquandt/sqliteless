@@ -58,21 +58,23 @@ pod_up() { # NAME HOSTPORT CONTAINERPORT
 # ---------- SQLite track (quicSQL + warden + Litestream) ----------
 
 sqlite_q() { # HOSTPORT SQL
-  curl -sf -m 5 "http://127.0.0.1:$1/app/query" -d "{\"sql\":\"$2\"}"
+  curl -sf -m "${Q_TIMEOUT:-5}" "http://127.0.0.1:$1/app/query" -d "{\"sql\":\"$2\"}"
 }
 
+# Optional replica size, as docker flags, e.g. RES_MAIN="--cpus 0.25 --memory 512m".
+# The init container gets RES_MAIN, like the main container in Container Apps.
 sqlite_up() { # NAME HOSTPORT
   local n=$1 port=$2 t0; t0=$(now_ms)
   docker volume create "vol-$n" >/dev/null
   # shellcheck disable=SC2046
-  docker run --rm --name "$n-init" --network $NET -v "vol-$n:/data" $(common_env "$n") \
+  docker run --rm --name "$n-init" --network $NET ${RES_MAIN:-} -v "vol-$n:/data" $(common_env "$n") \
     -e WARDEN_PREFIX="db/$RUN/app" sqliteless-sqlite sqlite-init 2> "$OUT/$RUN-$n-init.log" || {
       log "$n init failed"; tail -5 "$OUT/$RUN-$n-init.log" >&2; return 1; }
   local t_init; t_init=$(now_ms)
   pod_up "$n" "$port" 7775
-  docker run -d --name "$n" --network "container:$n-pod" -v "vol-$n:/data" -e SQLITELESS_OPEN=true sqliteless-sqlite serve >/dev/null
+  docker run -d --name "$n" --network "container:$n-pod" ${RES_MAIN:-} -v "vol-$n:/data" -e SQLITELESS_OPEN=true sqliteless-sqlite serve >/dev/null
   # shellcheck disable=SC2046
-  docker run -d --name "$n-warden" --network "container:$n-pod" -v "vol-$n:/data" $(common_env "$n") \
+  docker run -d --name "$n-warden" --network "container:$n-pod" ${RES_SIDE:-} -v "vol-$n:/data" $(common_env "$n") \
     -e WARDEN_PREFIX="db/$RUN/app" sqliteless-sqlite sqlite-run >/dev/null
   wait_until 60 sqlite_q "$port" "SELECT 1" || { log "$n never served"; return 1; }
   local t_ready; t_ready=$(now_ms)
