@@ -9,6 +9,9 @@ Azure Container Apps (Consumption plan + Blob).
 - **[Diagrams](docs/architecture.md)**: your projects and databases, what a deployment creates, cold start, rollout, crash
 - **[Why it is built this way](docs/why.md)**: the design decisions and the trade-offs
 - [Azure template reference](deploy/azure/README.md)
+- **[Example app](examples/kanban)**: a kanban board, locally with `file:`, with sqliteless in Docker, and in Azure
+- **[Cost estimate](docs/cost-estimate.md)**: a month of a team kanban board vs Azure SQL and Postgres
+- [Notes: growing past the replica's disk](docs/notes/growing-storage.md)
 
 ```
             HTTPS (Hrana / JSON)                 Blob Storage
@@ -178,6 +181,7 @@ Client notes:
 - `compose.yaml`: the local stack
 - `deploy/azure/`: Bicep and the deploy script
 - `docs/setup.md`, `docs/architecture.md`, `docs/why.md`: setup guide, diagrams, design rationale
+- `examples/kanban/`: example app (Node, `@libsql/client`, managed identity)
 - `harness/`: rollout, crash, chain and cold-start tests against Azurite
 - `docs/research/`: how we got here. The Postgres track (`warden pg-*`,
   `harness/images/pg`) is kept as research only; it is not part of the product.

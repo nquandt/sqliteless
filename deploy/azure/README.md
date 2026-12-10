@@ -95,6 +95,8 @@ about 1 GB on `small`, a few GB on `large`.
 
 ### Getting more disk than the size gives
 
+Future directions are collected in [docs/notes/growing-storage.md](../../docs/notes/growing-storage.md).
+
 Container Apps can't give a replica a bigger *local* disk independent of its
 vCPU. The options, from least to most change:
 

@@ -1,0 +1,16 @@
+{
+  "name": "sqliteless-kanban-example",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "start": "node server.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dependencies": {
+    "@azure/identity": "^4.14.1",
+    "@libsql/client": "^0.18.0"
+  }
+}

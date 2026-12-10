@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Kanban on sqliteless</title>
+<style>
+  :root { --bg:#f6f8fa; --col:#eef1f4; --card:#fff; --line:#d0d7de; --fg:#1f2328; --muted:#656d76; --accent:#1f6feb; font:14px/1.4 system-ui, sans-serif; color:var(--fg); }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0d1117; --col:#161b22; --card:#1c2128; --line:#30363d; --fg:#e6edf3; --muted:#8d96a0; } }
+  body { margin:0; background:var(--bg); }
+  header { display:flex; gap:12px; align-items:center; padding:12px 20px; border-bottom:1px solid var(--line); }
+  header h1 { font-size:16px; margin:0; } header .muted { color:var(--muted); font-size:12px; }
+  form { display:flex; gap:8px; margin-left:auto; }
+  input, button { font:inherit; color:inherit; background:var(--card); border:1px solid var(--line); border-radius:6px; padding:5px 9px; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .board { display:grid; grid-template-columns:repeat(3, minmax(220px, 1fr)); gap:14px; padding:16px 20px; }
+  .col { background:var(--col); border:1px solid var(--line); border-radius:10px; padding:10px; min-height:60vh; }
+  .col h2 { font-size:13px; margin:2px 4px 10px; color:var(--muted); text-transform:uppercase; letter-spacing:.04em; }
+  .col.over { outline:2px dashed var(--accent); }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:9px 10px; margin-bottom:8px; cursor:grab; display:flex; gap:8px; }
+  .card .t { flex:1; } .card .a { color:var(--muted); font-size:12px; }
+  .card button { border:none; background:none; color:var(--muted); padding:0 2px; cursor:pointer; }
+  #status { color:var(--muted); font-size:12px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Kanban</h1><span class="muted">on sqliteless</span><span id="status"></span>
+  <form id="add"><input name="title" placeholder="New card" required /><input name="assignee" placeholder="Assignee" size="10" /><button class="primary">Add</button></form>
+</header>
+<main class="board" id="board"></main>
+<script>
+const $ = (s) => document.querySelector(s);
+const status = (t) => ($("#status").textContent = t ?? "");
+async function api(method, path, body) {
+  const r = await fetch(path, { method, headers: { "content-type": "application/json" }, body: body && JSON.stringify(body) });
+  if (!r.ok) throw new Error((await r.json()).error ?? r.status);
+  return r.json();
+}
+async function load() {
+  status("loading…");
+  const cols = await api("GET", "/api/board");
+  $("#board").replaceChildren(...cols.map((c) => {
+    const col = Object.assign(document.createElement("section"), { className: "col" });
+    col.dataset.id = c.id;
+    col.innerHTML = `<h2>${c.name} · ${c.cards.length}</h2>`;
+    for (const k of c.cards) {
+      const el = Object.assign(document.createElement("div"), { className: "card", draggable: true });
+      el.innerHTML = `<span class="t"></span><span class="a"></span><button title="Delete">×</button>`;
+      el.querySelector(".t").textContent = k.title;
+      el.querySelector(".a").textContent = k.assignee ?? "";
+      el.dataset.id = k.id;
+      el.ondragstart = (e) => e.dataTransfer.setData("text/plain", k.id);
+      el.querySelector("button").onclick = async () => { await api("DELETE", `/api/cards/${k.id}`); load(); };
+      col.append(el);
+    }
+    col.ondragover = (e) => { e.preventDefault(); col.classList.add("over"); };
+    col.ondragleave = () => col.classList.remove("over");
+    col.ondrop = async (e) => {
+      e.preventDefault(); col.classList.remove("over");
+      const id = e.dataTransfer.getData("text/plain");
+      await api("PATCH", `/api/cards/${id}`, { column_id: c.id, position: Date.now() / 1000 });
+      load();
+    };
+    return col;
+  }));
+  status(`updated ${new Date().toLocaleTimeString()}`);
+}
+$("#add").onsubmit = async (e) => {
+  e.preventDefault();
+  const f = new FormData(e.target);
+  await api("POST", "/api/cards", { title: f.get("title"), assignee: f.get("assignee") || null });
+  e.target.reset(); load();
+};
+// Refresh when the tab comes back into focus, not on a timer: a timer in an
+// open tab keeps the database awake (and billed) all day and night.
+document.addEventListener("visibilitychange", () => document.visibilityState === "visible" && load());
+load().catch((e) => status(String(e)));
+</script>
+</body>
+</html>

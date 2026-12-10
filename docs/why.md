@@ -157,6 +157,27 @@ needs no client secret. It talks to the same JSON API as everything else, so
 it can't do anything the caller's role doesn't allow. Off by default in
 Azure; on by default locally.
 
+## One public port
+
+A Container App's HTTPS address (its FQDN) maps to exactly one target port in
+the replica. Container Apps already runs Envoy in front of that port (TLS,
+routing, scale-on-request), so we don't add another proxy (Caddy, Nginx,
+Envoy) inside the container. The gateway, `warden serve`, is that one port,
+`:7775`, and routes by path:
+
+| Path | Goes to |
+| --- | --- |
+| `/<db>/…` (Hrana `/v2/pipeline`, JSON `/query`, `/backup`) | quicSQL on `127.0.0.1:7776` (with the caller's role in Entra mode) |
+| `/_explorer/…` | the explorer's static files, embedded in the binary |
+| `/_sqliteless/config`, `/_sqliteless/whoami` | the gateway itself |
+| `/_health` | quicSQL (probes) |
+
+Everything else in the replica stays private: quicSQL listens on loopback,
+and the sidecar's `:7790` (`/health`, `/ready`) is only used by the platform's
+probes, which reach containers directly and not through ingress. Container
+Apps can map extra TCP ports (`additionalPortMappings`), but nothing here
+needs one.
+
 ## Why managed identity for storage
 
 The storage account has shared-key access turned off. The app's
