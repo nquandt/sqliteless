@@ -1,0 +1,339 @@
+package serve
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/coreos/go-oidc/v3/oidc"
+)
+
+// The gateway is what listens on the public port. It proxies everything to
+// quicSQL on loopback and adds what quicSQL does not have:
+//
+//   - Entra ID: it validates Microsoft Entra access tokens itself (signature,
+//     issuer, audience, expiry) and maps the app roles in the token to
+//     quicSQL grants, by swapping the caller's token for an internal one.
+//     Easy Auth in front of the app is defence in depth, not trusted.
+//   - The database explorer (a static web app) at /_explorer/, when enabled.
+
+const (
+	// RoleRead and RoleWrite are the app roles defined on the database's app
+	// registration. Write includes read.
+	RoleRead  = "Database.Read"
+	RoleWrite = "Database.Write"
+
+	explorerPrefix = "/_explorer/"
+	configPath     = "/_sqliteless/config"
+	whoamiPath     = "/_sqliteless/whoami"
+)
+
+// Entra configures token validation. Issuer and KeysURL default to the
+// Microsoft Entra v2 endpoints of TenantID; tests point them elsewhere.
+type Entra struct {
+	ClientID string
+	TenantID string
+	Issuer   string
+	KeysURL  string
+}
+
+func (e *Entra) issuer() string {
+	if e.Issuer != "" {
+		return e.Issuer
+	}
+	return "https://login.microsoftonline.com/" + e.TenantID + "/v2.0"
+}
+
+func (e *Entra) keysURL() string {
+	if e.KeysURL != "" {
+		return e.KeysURL
+	}
+	return "https://login.microsoftonline.com/" + e.TenantID + "/discovery/v2.0/keys"
+}
+
+// Principal is a validated caller.
+type Principal struct {
+	Name  string   `json:"name"`
+	ID    string   `json:"id"`
+	App   string   `json:"app,omitempty"`
+	Roles []string `json:"roles"`
+	Level string   `json:"level"` // read-only | read-write | none
+}
+
+type claims struct {
+	OID               string   `json:"oid"`
+	Name              string   `json:"name"`
+	PreferredUsername string   `json:"preferred_username"`
+	AZP               string   `json:"azp"`
+	AppID             string   `json:"appid"`
+	Roles             []string `json:"roles"`
+}
+
+// Gateway is the public HTTP handler.
+type Gateway struct {
+	opts     Options
+	upstream *httputil.ReverseProxy
+	verifier *oidc.IDTokenVerifier
+	explorer http.Handler
+	log      *slog.Logger
+
+	// internal quicSQL bearer tokens (Entra mode), random per process
+	writeToken, readToken string
+}
+
+// NewGateway builds the handler. upstream is quicSQL's loopback URL.
+func NewGateway(ctx context.Context, o Options, upstream *url.URL, log *slog.Logger) *Gateway {
+	g := &Gateway{opts: o, log: log}
+	p := httputil.NewSingleHostReverseProxy(upstream)
+	p.FlushInterval = -1 // stream backups and long responses as they come
+	p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		writeJSONErr(w, http.StatusBadGateway, "database not ready: "+err.Error())
+	}
+	g.upstream = p
+	if o.Entra != nil {
+		g.verifier = oidc.NewVerifier(o.Entra.issuer(),
+			oidc.NewRemoteKeySet(ctx, o.Entra.keysURL()),
+			&oidc.Config{ClientID: o.Entra.ClientID})
+	}
+	if o.Explorer != nil {
+		g.explorer = explorerHandler(o.Explorer)
+	}
+	return g
+}
+
+func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	switch {
+	case r.URL.Path == "/_explorer":
+		http.Redirect(w, r, explorerPrefix, http.StatusMovedPermanently)
+		return
+	case strings.HasPrefix(r.URL.Path, explorerPrefix):
+		if g.explorer == nil {
+			writeJSONErr(w, http.StatusNotFound, "the explorer is turned off (SQLITELESS_EXPLORER=true turns it on)")
+			return
+		}
+		g.explorer.ServeHTTP(w, r)
+		return
+	case r.URL.Path == configPath:
+		g.serveConfig(w)
+		return
+	case r.URL.Path == "/_health":
+		g.upstream.ServeHTTP(w, r)
+		return
+	}
+
+	if g.verifier == nil { // token or open mode: quicSQL decides
+		if r.URL.Path == whoamiPath {
+			writeJSON(w, http.StatusOK, map[string]any{"mode": g.mode()})
+			return
+		}
+		g.upstream.ServeHTTP(w, r)
+		return
+	}
+
+	p, err := g.authenticate(r)
+	if err != nil {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		writeJSONErr(w, http.StatusUnauthorized, err.Error())
+		g.log.Info("denied", "status", 401, "path", r.URL.Path, "err", err)
+		return
+	}
+	if r.URL.Path == whoamiPath {
+		writeJSON(w, http.StatusOK, map[string]any{"mode": g.mode(), "principal": p})
+		return
+	}
+	var internal string
+	switch p.Level {
+	case "read-write":
+		internal = g.writeToken
+	case "read-only":
+		internal = g.readToken
+	default:
+		writeJSONErr(w, http.StatusForbidden, fmt.Sprintf("%s has no %s or %s role on this database", p.Name, RoleRead, RoleWrite))
+		g.log.Info("denied", "status", 403, "path", r.URL.Path, "principal", p.Name, "id", p.ID)
+		return
+	}
+	r = r.Clone(r.Context())
+	r.Header.Set("Authorization", "Bearer "+internal)
+	g.upstream.ServeHTTP(w, r)
+}
+
+func (g *Gateway) authenticate(r *http.Request) (*Principal, error) {
+	raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if !ok || raw == "" {
+		return nil, errors.New("missing bearer token")
+	}
+	tok, err := g.verifier.Verify(r.Context(), raw)
+	if err != nil {
+		return nil, fmt.Errorf("invalid token: %w", err)
+	}
+	var c claims
+	if err := tok.Claims(&c); err != nil {
+		return nil, fmt.Errorf("invalid token claims: %w", err)
+	}
+	return principalFrom(c), nil
+}
+
+func principalFrom(c claims) *Principal {
+	p := &Principal{ID: c.OID, Roles: c.Roles, App: c.AZP}
+	if p.App == "" {
+		p.App = c.AppID
+	}
+	p.Name = c.PreferredUsername
+	if p.Name == "" {
+		p.Name = c.Name
+	}
+	if p.Name == "" {
+		p.Name = "app " + p.App
+	}
+	if p.Roles == nil {
+		p.Roles = []string{}
+	}
+	switch {
+	case slices.Contains(c.Roles, RoleWrite):
+		p.Level = "read-write"
+	case slices.Contains(c.Roles, RoleRead):
+		p.Level = "read-only"
+	default:
+		p.Level = "none"
+	}
+	return p
+}
+
+func (g *Gateway) mode() string {
+	switch {
+	case g.opts.Entra != nil:
+		return "entra"
+	case g.opts.Token != "":
+		return "token"
+	default:
+		return "open"
+	}
+}
+
+// serveConfig tells the explorer how to sign in. Nothing here is secret.
+func (g *Gateway) serveConfig(w http.ResponseWriter) {
+	cfg := map[string]any{"mode": g.mode(), "database": g.opts.DBName}
+	if e := g.opts.Entra; e != nil {
+		cfg["clientId"] = e.ClientID
+		cfg["tenantId"] = e.TenantID
+		cfg["authority"] = strings.TrimSuffix(e.issuer(), "/v2.0")
+		cfg["scope"] = "api://" + e.ClientID + "/access_as_user"
+	}
+	writeJSON(w, http.StatusOK, cfg)
+}
+
+func explorerHandler(files fs.FS) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(path.Clean(r.URL.Path), "/_explorer")
+		name = strings.TrimPrefix(name, "/")
+		if name == "" {
+			name = "index.html"
+		}
+		b, err := fs.ReadFile(files, name)
+		if err != nil { // client-side routes fall back to the app
+			name = "index.html"
+			if b, err = fs.ReadFile(files, name); err != nil {
+				http.Error(w, "explorer not built into this image", http.StatusNotFound)
+				return
+			}
+		}
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Content-Security-Policy",
+			"default-src 'self'; connect-src 'self' https://login.microsoftonline.com; "+
+				"frame-src https://login.microsoftonline.com; img-src 'self' data:; style-src 'self' 'unsafe-inline'; frame-ancestors 'none'")
+		http.ServeContent(w, r, name, time.Time{}, bytes.NewReader(b))
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func writeJSONErr(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]any{"error": map[string]string{"message": msg}})
+}
+
+func randomToken() string {
+	b := make([]byte, 32)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return "gw-" + hex.EncodeToString(b)
+}
+
+// Run starts quicSQL on loopback and the gateway on o.Listen, and returns
+// when quicSQL exits. On ctx cancellation (SIGTERM) quicSQL gets SIGTERM and
+// the gateway keeps serving until it is gone, so in-flight requests finish.
+func Run(ctx context.Context, o Options, log *slog.Logger) error {
+	if o.ConfigFile != "" { // your own quicSQL config: no gateway
+		return Exec(o)
+	}
+	public := o.Listen
+	o.Listen = o.internalListen()
+
+	g := NewGateway(context.WithoutCancel(ctx), o, &url.URL{Scheme: "http", Host: o.Listen}, log)
+	if o.Entra != nil {
+		g.writeToken, g.readToken = randomToken(), randomToken()
+		o.Token, o.ReadToken = g.writeToken, g.readToken
+	}
+	cfg, err := Config(o)
+	if err != nil {
+		return err
+	}
+	path := filepath.Join(os.TempDir(), "quicsql.yaml")
+	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
+		return err
+	}
+
+	ln, err := net.Listen("tcp", public)
+	if err != nil {
+		return err
+	}
+	srv := &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}
+	go func() { _ = srv.Serve(ln) }()
+
+	cmd := exec.Command("quicsql", "--config", path)
+	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	log.Info("serving", "listen", public, "mode", g.mode(), "explorer", o.Explorer != nil, "quicsql", o.Listen)
+
+	exited := make(chan error, 1)
+	go func() { exited <- cmd.Wait() }()
+	select {
+	case err = <-exited:
+	case <-ctx.Done():
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+		err = <-exited
+	}
+	shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = srv.Shutdown(shut)
+	if ctx.Err() != nil {
+		return nil // stopped on purpose
+	}
+	return fmt.Errorf("quicsql exited: %v", err)
+}

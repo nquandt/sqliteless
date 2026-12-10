@@ -118,24 +118,44 @@ snapshot. Result: 3.5-4.7 s at 1 GB with 1x disk
   endpoint. libSQL's own server (sqld) has its own storage layer whose backup
   ("bottomless") targets S3, not Azure.
 
-## Why Easy Auth is optional, not the default
+## Why Entra auth is in the container, with Easy Auth in front
 
 quicSQL's auth is static bearer tokens; it can't validate Entra ID tokens.
-Container Apps built-in authentication (Easy Auth) can, in front of the
-container, so in `AUTH=entra` mode callers use their managed identity and
-there is no secret at all.
+Easy Auth (Container Apps built-in authentication) can validate them, but on
+its own it only answers "is this a valid token for this app?". It can't tell
+quicSQL whether the caller may write. So `AUTH=entra` uses both:
 
-It's not the default because:
+- **Easy Auth** at the edge rejects anything without a valid token for the
+  database before it reaches (or wakes) the replica.
+- **The sqliteless gateway** (`warden serve`, in front of quicSQL inside the
+  container) validates the token again against Entra's signing keys, reads
+  its app roles, and swaps it for an internal quicSQL token: `Database.Write`
+  gets read-write, `Database.Read` read-only, no role gets `403`. The gateway
+  doesn't trust headers set by Easy Auth, so it is safe on its own as well.
+- **Entra** only issues tokens for the database to principals that have one
+  of the roles (assignment required on the service principal).
 
-- only Azure identities (or Entra app registrations) can call; a laptop, CI
-  in another cloud or a quick `curl` need extra setup;
-- tokens expire hourly, so clients need a small fetch hook instead of a fixed
-  `authToken`;
-- every allowed caller is read-write; there is no read-only equivalent;
-- it can't be run locally, so local and cloud differ in auth (only).
+App roles are what you'd expect from RBAC: assign them to people, groups and
+managed identities in the Entra admin center, and the explorer and the API
+honour them the same way.
 
-Tokens work everywhere with zero setup; Entra is better when every caller is
-in Azure. The deploy script does both.
+Entra mode is not the default because only Azure identities and people in
+your tenant can call; a laptop script, CI in another cloud or a quick `curl`
+need extra setup; tokens expire hourly, so clients need a small fetch hook;
+and local runs stay open or token-based. Tokens work everywhere with zero
+setup.
+
+## Why the explorer lives in the same container
+
+The point is "deploy and you already have a database viewer": same URL, same
+sign-in, same permissions, nothing to install or connect. It is a small static
+web app (React, about 140 kB gzipped, mostly the Microsoft sign-in library)
+embedded in the `warden` binary and served by the gateway at `/_explorer/`,
+so it costs nothing when the app is scaled to zero and adds no container.
+It signs in with MSAL (authorization code + PKCE), so the app registration
+needs no client secret. It talks to the same JSON API as everything else, so
+it can't do anything the caller's role doesn't allow. Off by default in
+Azure; on by default locally.
 
 ## Why managed identity for storage
 

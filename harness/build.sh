@@ -17,5 +17,6 @@ if [ ! -x bin/wal-g ]; then
   mv bin/wal-g-pg-24.04-amd64 bin/wal-g
 fi
 docker build -q ${EXTRA_CA:+--secret id=extra_ca,src=$EXTRA_CA} \
+  ${GO_IMAGE:+--build-arg GO_IMAGE=$GO_IMAGE} ${NODE_IMAGE:+--build-arg NODE_IMAGE=$NODE_IMAGE} \
   --build-arg BASE=gcr.io/distroless/static-debian12:debug -t sqliteless-sqlite -f ../image/Dockerfile ..
 docker build -q -t sqliteless-pg -f images/pg/Dockerfile .

@@ -13,8 +13,13 @@
 #                    entra: Container Apps Easy Auth with Microsoft Entra tokens
 #   SQLITELESS_TOKEN AUTH=token: read-write token; generated if unset (printed once)
 #   ENTRA_CLIENT_ID  AUTH=entra: app registration for the API; created if unset
-#   CALLERS          AUTH=entra: comma-separated client IDs of the managed
-#                    identities/apps allowed to connect
+#   WRITERS          AUTH=entra: who gets Database.Write, comma-separated:
+#                    managed identity / app client IDs, user UPNs, group IDs
+#                    (CALLERS is accepted as an alias)
+#   READERS          AUTH=entra: who gets Database.Read, same forms
+#   ASSIGN_ME        AUTH=entra: also give you (the signed-in user) Database.Write
+#                    (default: true when EXPLORER=true)
+#   EXPLORER         true: serve the database explorer at /_explorer/
 #   SIZE             small | medium | large (default: small)
 #   MIN_REPLICAS     0 (scale to zero, default) or 1
 #
@@ -29,7 +34,71 @@ NAME=${NAME:-sqliteless}
 SIZE=${SIZE:-small}
 MIN_REPLICAS=${MIN_REPLICAS:-0}
 AUTH=${AUTH:-token}
+EXPLORER=${EXPLORER:-false}
+WRITERS=${WRITERS:-${CALLERS:-}}
+READERS=${READERS:-}
+ASSIGN_ME=${ASSIGN_ME:-$EXPLORER}
 case $AUTH in token|entra) ;; *) echo "AUTH must be token or entra" >&2; exit 2 ;; esac
+
+GRAPH=https://graph.microsoft.com/v1.0
+# Fixed IDs so re-runs update instead of duplicating (unique within the app).
+SCOPE_ID=5c0b8f3e-2a4d-4c61-9b7e-1d2f3a4b5c01
+ROLE_READ_ID=5c0b8f3e-2a4d-4c61-9b7e-1d2f3a4b5c02
+ROLE_WRITE_ID=5c0b8f3e-2a4d-4c61-9b7e-1d2f3a4b5c03
+
+# The app registration stands for the database: v2 tokens for api://<id>, a
+# delegated scope the explorer signs in with, and the two app roles.
+configure_app_registration() {
+  APP_OBJECT_ID=$(az ad app show --id "$ENTRA_CLIENT_ID" --query id -o tsv)
+  az rest --method PATCH --uri "$GRAPH/applications/$APP_OBJECT_ID" --headers Content-Type=application/json --body "{
+    \"identifierUris\": [\"api://$ENTRA_CLIENT_ID\"],
+    \"api\": {\"requestedAccessTokenVersion\": 2, \"oauth2PermissionScopes\": [{
+      \"id\": \"$SCOPE_ID\", \"value\": \"access_as_user\", \"type\": \"User\", \"isEnabled\": true,
+      \"adminConsentDisplayName\": \"Use the database as the signed-in user\",
+      \"adminConsentDescription\": \"Lets the sqliteless explorer query the database with the signed-in user's role.\",
+      \"userConsentDisplayName\": \"Use the database as you\",
+      \"userConsentDescription\": \"Lets the sqliteless explorer query the database with your role.\"}]},
+    \"appRoles\": [
+      {\"id\": \"$ROLE_READ_ID\", \"value\": \"Database.Read\", \"displayName\": \"Database reader\",
+       \"description\": \"Read-only queries.\", \"allowedMemberTypes\": [\"User\", \"Application\"], \"isEnabled\": true},
+      {\"id\": \"$ROLE_WRITE_ID\", \"value\": \"Database.Write\", \"displayName\": \"Database writer\",
+       \"description\": \"Reads, writes and schema changes.\", \"allowedMemberTypes\": [\"User\", \"Application\"], \"isEnabled\": true}]
+  }" -o none
+  # The explorer is part of this app: let it use the scope without a consent prompt.
+  az rest --method PATCH --uri "$GRAPH/applications/$APP_OBJECT_ID" --headers Content-Type=application/json --body "{
+    \"api\": {\"preAuthorizedApplications\": [{\"appId\": \"$ENTRA_CLIENT_ID\", \"delegatedPermissionIds\": [\"$SCOPE_ID\"]}]}
+  }" -o none 2>/dev/null || echo "note: could not pre-authorize the explorer; users may see a one-time consent prompt" >&2
+  SP_ID=$(az ad sp show --id "$ENTRA_CLIENT_ID" --query id -o tsv 2>/dev/null || az ad sp create --id "$ENTRA_CLIENT_ID" --query id -o tsv)
+  # Only principals with a role assignment can get a token for the database.
+  az ad sp update --id "$ENTRA_CLIENT_ID" --set appRoleAssignmentRequired=true -o none
+}
+
+# resolve <client id | UPN | object id | group> -> directory object id
+resolve_principal() {
+  az ad sp show --id "$1" --query id -o tsv 2>/dev/null ||
+    az ad user show --id "$1" --query id -o tsv 2>/dev/null ||
+    az ad group show -g "$1" --query id -o tsv 2>/dev/null
+}
+
+# assign_role <comma-separated principals> <role id> <role name>
+assign_role() {
+  local p id out
+  for p in ${1//,/ }; do
+    if ! id=$(resolve_principal "$p") || [ -z "$id" ]; then
+      echo "warning: $p not found in Entra ID; skipped" >&2
+      continue
+    fi
+    if out=$(az rest --method POST --uri "$GRAPH/servicePrincipals/$SP_ID/appRoleAssignedTo" \
+      --headers Content-Type=application/json \
+      --body "{\"principalId\": \"$id\", \"resourceId\": \"$SP_ID\", \"appRoleId\": \"$2\"}" -o none 2>&1); then
+      echo "granted $3 to $p"
+    elif grep -qi "already exists" <<<"$out"; then
+      echo "$p already has $3"
+    else
+      echo "warning: could not grant $3 to $p: $out" >&2
+    fi
+  done
+}
 TAG=${TAG:-$(git rev-parse --short HEAD 2>/dev/null || date +%s)}
 
 if ! az group show -n "$RESOURCE_GROUP" >/dev/null 2>&1; then
@@ -63,16 +132,11 @@ else
       ENTRA_CLIENT_ID=$(az ad app create --display-name "$APP_REG" \
         --sign-in-audience AzureADMyOrg --query appId -o tsv)
     fi
-    # v2 tokens: issuer login.microsoftonline.com/<tenant>/v2.0, audience = client ID.
-    az ad app update --id "$ENTRA_CLIENT_ID" --identifier-uris "api://$ENTRA_CLIENT_ID" \
-      --set api.requestedAccessTokenVersion=2 -o none
-    az ad sp show --id "$ENTRA_CLIENT_ID" >/dev/null 2>&1 || az ad sp create --id "$ENTRA_CLIENT_ID" -o none
   fi
-  ids=
-  for c in ${CALLERS//,/ }; do ids+="\"$c\","; done
-  [ -n "$ids" ] || echo "warning: CALLERS is empty; nobody can connect until you add one" >&2
-  AUTH_PARAMS+=(entraClientId="$ENTRA_CLIENT_ID" "entraAllowedClientIds=[${ids%,}]")
+  configure_app_registration
+  AUTH_PARAMS+=(entraClientId="$ENTRA_CLIENT_ID")
 fi
+AUTH_PARAMS+=(explorer="$EXPLORER")
 
 echo "deploying"
 URL=$(az deployment group create -g "$RESOURCE_GROUP" -n "sqliteless-$TAG" \
@@ -80,6 +144,18 @@ URL=$(az deployment group create -g "$RESOURCE_GROUP" -n "sqliteless-$TAG" \
   -p name="$NAME" image="$ACR_NAME.azurecr.io/sqliteless:$TAG" acrName="$ACR_NAME" \
      size="$SIZE" minReplicas="$MIN_REPLICAS" "${AUTH_PARAMS[@]}" \
   --query properties.outputs.url.value -o tsv)
+
+if [ "$AUTH" = entra ]; then
+  FQDN=$(az deployment group show -g "$RESOURCE_GROUP" -n "sqliteless-$TAG" --query properties.outputs.fqdn.value -o tsv)
+  if [ "$EXPLORER" = true ]; then
+    az rest --method PATCH --uri "$GRAPH/applications/$APP_OBJECT_ID" --headers Content-Type=application/json \
+      --body "{\"spa\": {\"redirectUris\": [\"https://$FQDN/_explorer/\"]}}" -o none
+  fi
+  [ "$ASSIGN_ME" = true ] && WRITERS="${WRITERS:+$WRITERS,}$(az ad signed-in-user show --query id -o tsv)"
+  [ -n "$WRITERS" ] && assign_role "$WRITERS" "$ROLE_WRITE_ID" Database.Write
+  [ -n "$READERS" ] && assign_role "$READERS" "$ROLE_READ_ID" Database.Read
+  [ -n "$WRITERS$READERS" ] || echo "warning: nobody has a role yet; set WRITERS/READERS and re-run" >&2
+fi
 
 echo
 echo "url:   $URL"
@@ -92,5 +168,6 @@ if [ "$AUTH" = token ]; then
   echo "try:   curl -s -H \"Authorization: Bearer \$SQLITELESS_TOKEN\" ${URL}query -d '{\"sql\":\"SELECT 1\"}'"
 else
   echo "scope: api://$ENTRA_CLIENT_ID/.default"
-  echo "       callers get a token for this scope with their managed identity"
+  echo "       apps get a token for this scope with their managed identity"
 fi
+if [ "$EXPLORER" = true ]; then echo "explorer: ${URL%/*/}/_explorer/"; fi

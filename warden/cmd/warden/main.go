@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nquandt/sqliteless/warden/explorer"
 	"github.com/nquandt/sqliteless/warden/pgtrack"
 	"github.com/nquandt/sqliteless/warden/serve"
 	"github.com/nquandt/sqliteless/warden/sqlitetrack"
@@ -72,15 +73,35 @@ func main() {
 	var err error
 	switch os.Args[1] {
 	case "serve":
-		err = serve.Exec(serve.Options{
-			DBName:     env("SQLITELESS_DB", "app"),
-			DBPath:     env("WARDEN_DB", "/data/app.db"),
-			Listen:     env("SQLITELESS_LISTEN", "0.0.0.0:7775"),
-			Token:      os.Getenv("SQLITELESS_TOKEN"),
-			ReadToken:  os.Getenv("SQLITELESS_READ_TOKEN"),
-			Open:       os.Getenv("SQLITELESS_OPEN") == "true",
-			ConfigFile: os.Getenv("SQLITELESS_QUICSQL_CONFIG"),
-		})
+		o := serve.Options{
+			DBName:         env("SQLITELESS_DB", "app"),
+			DBPath:         env("WARDEN_DB", "/data/app.db"),
+			Listen:         env("SQLITELESS_LISTEN", "0.0.0.0:7775"),
+			InternalListen: os.Getenv("SQLITELESS_INTERNAL_LISTEN"),
+			Token:          os.Getenv("SQLITELESS_TOKEN"),
+			ReadToken:      os.Getenv("SQLITELESS_READ_TOKEN"),
+			Open:           os.Getenv("SQLITELESS_OPEN") == "true",
+			ConfigFile:     os.Getenv("SQLITELESS_QUICSQL_CONFIG"),
+		}
+		if id := os.Getenv("SQLITELESS_ENTRA_CLIENT_ID"); id != "" {
+			if o.Token != "" || o.ReadToken != "" {
+				fmt.Fprintln(os.Stderr, "warden: SQLITELESS_ENTRA_CLIENT_ID replaces SQLITELESS_TOKEN/SQLITELESS_READ_TOKEN; set one or the other")
+				os.Exit(2)
+			}
+			o.Open = false
+			o.Entra = &serve.Entra{
+				ClientID: id,
+				TenantID: os.Getenv("SQLITELESS_ENTRA_TENANT_ID"),
+				Issuer:   os.Getenv("SQLITELESS_ENTRA_ISSUER"),
+				KeysURL:  os.Getenv("SQLITELESS_ENTRA_KEYS_URL"),
+			}
+		}
+		if os.Getenv("SQLITELESS_EXPLORER") == "true" {
+			if o.Explorer = explorer.Files(); o.Explorer == nil {
+				log.Warn("SQLITELESS_EXPLORER=true but this binary was built without the explorer")
+			}
+		}
+		err = serve.Run(ctx, o, log)
 	case "sqlite-gate":
 		err = sqlitetrack.HoldGate(os.Args[2])
 	case "sqlite-init", "sqlite-run":

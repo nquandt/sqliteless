@@ -7,10 +7,11 @@ param name = 'sqliteless'
 param image = '<registry>.azurecr.io/sqliteless:<tag>'
 param acrName = '<registry>'
 param auth = 'token'
+param explorer = false
 param appToken = readEnvironmentVariable('SQLITELESS_TOKEN', '')
 // auth = 'entra' instead (see deploy/azure/README.md):
 // param entraClientId = '<app registration client id>'
-// param entraAllowedClientIds = ['<caller managed identity client id>']
+// Role assignments (Database.Read / Database.Write) are made in Entra ID; deploy.sh does it.
 param databaseName = 'app'
 param size = 'small'
 param minReplicas = 0

@@ -1,7 +1,7 @@
 # sqliteless locally: the same image and the same three roles as the cloud
 # replica, with Azurite standing in for Azure Blob Storage.
 #
-#   docker compose up -d --build        # http://localhost:7775/app/
+#   docker compose up -d --build        # http://localhost:7775/app/, explorer at /_explorer/
 #   docker compose down                 # graceful: the sidecar syncs and hands over
 #   docker compose down -v              # also forget the local copy and Azurite
 #
@@ -46,6 +46,7 @@ services:
       SQLITELESS_DB: app
       SQLITELESS_TOKEN: ${SQLITELESS_TOKEN:-}
       SQLITELESS_OPEN: ${SQLITELESS_OPEN:-true}
+      SQLITELESS_EXPLORER: ${SQLITELESS_EXPLORER:-true}   # http://localhost:7775/_explorer/
     ports: ["7775:7775"]
     volumes: [data:/data]
     depends_on:

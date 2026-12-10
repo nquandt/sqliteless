@@ -63,23 +63,27 @@ with `url: "file:test.db"` runs the same SQL in-process.
 
 ## 2. Pick an auth mode
 
-quicSQL's own auth is static bearer tokens; it cannot validate Entra ID
-(JWT) tokens. So there are two modes, picked with `AUTH`:
+quicSQL's own auth is static bearer tokens. For Microsoft Entra ID, the
+sqliteless gateway in the container validates Entra access tokens itself and
+maps app roles to quicSQL's read-only/read-write, with Container Apps
+built-in authentication (Easy Auth) in front as a first check. Pick with
+`AUTH`:
 
-| | `token` (default) | `entra` (Easy Auth) |
+| | `token` (default) | `entra` |
 | --- | --- | --- |
-| Who checks | quicSQL, inside the container | Container Apps built-in authentication, before the container |
-| Credential | a long random string you store | the caller's managed identity; no secret anywhere |
-| Callers | anything with the token: Azure, other clouds, laptops, CI | Azure resources with a managed identity, or Entra app registrations |
-| Read-only callers | yes (`readToken`) | no, every allowed caller is read-write |
-| Rotation | redeploy with a new token, update callers | nothing to rotate; add or remove caller IDs |
+| Who checks | quicSQL, inside the container | Easy Auth at the edge, then the gateway in the container |
+| Credential | a long random string you store | the caller's own identity: managed identity for apps, Entra sign-in for people; no secret anywhere |
+| Callers | anything with the token: Azure, other clouds, laptops, CI | Azure resources with a managed identity, app registrations, and people in your tenant |
+| Read-only access | yes (`readToken`) | yes, the `Database.Read` role |
+| Granting and revoking | redeploy with a new token, update callers | assign or remove an app role (users, groups, identities) |
+| Explorer | asks for the token | sign in with Microsoft |
 | Client code | `authToken: "..."` | fetch a token (cached, about 1 h) and send it as the bearer |
-| Same locally | yes | no (local stays token/open) |
-| Needs Entra rights | no | to create the app registration (once) |
+| Same locally | yes | no (local stays open or token) |
+| Needs Entra rights | no | to create the app registration and assign its roles |
 
-Use `entra` when every caller runs in Azure with a managed identity: there
-is no secret to leak or rotate. Use `token` for anything else, or when you
-want a read-only credential.
+Use `entra` for teams on Azure: no secret to leak or rotate, per-person and
+per-app access, and the explorer behind your normal Microsoft sign-in. Use
+`token` for callers outside Azure, or to get going without touching Entra.
 
 ## 3. Deploy with tokens
 
@@ -125,7 +129,7 @@ warm), `TAG`, `ACR_NAME`. A read-only token is a template parameter
 (`readToken`); pass it with `az deployment group create` (see the deploy
 README).
 
-## 4. Deploy with Entra ID (Easy Auth)
+## 4. Deploy with Entra ID
 
 ### 4.1 Give each calling app a managed identity
 
@@ -151,40 +155,76 @@ az containerapp update -g rg-myapp -n myapp --set-env-vars AZURE_CLIENT_ID=<clie
 ### 4.2 Deploy
 
 ```bash
-AUTH=entra CALLERS=<client id>[,<client id>...] \
+AUTH=entra EXPLORER=true \
+  WRITERS=<app client id>,alice@contoso.com READERS=<group object id> \
   RESOURCE_GROUP=rg-sqliteless LOCATION=eastus ./deploy/azure/deploy.sh
 ```
 
+`WRITERS` and `READERS` take managed identity or app client IDs, user names
+(UPNs) or object IDs, and group object IDs. With `EXPLORER=true` you (the
+signed-in `az` user) also get `Database.Write`, unless `ASSIGN_ME=false`.
+
 In addition to the token deployment, the script:
 
-1. Creates an app registration `sqliteless-<NAME>` that stands for the
-   database API (skipped if `ENTRA_CLIENT_ID` is set or it already exists),
-   with identifier URI `api://<client id>`, v2 access tokens, and a service
-   principal so tokens can be issued for it. This needs permission to create
-   app registrations (by default every user can, unless your tenant turned it
-   off; otherwise ask an admin to create it and pass `ENTRA_CLIENT_ID`).
-2. Deploys the app with quicSQL's own auth off and Container Apps
-   authentication on:
-   - requests without a valid token get `401` before they reach the container;
-   - the token must be issued by your tenant for `api://<client id>`;
-   - its caller (`appid`/`azp` claim) must be in `CALLERS`. With an empty
-     `CALLERS` nobody gets in (the template fails closed rather than
-     admitting every app in the tenant).
-3. Prints the scope callers ask for: `api://<client id>/.default`.
+1. Creates the app registration `sqliteless-<NAME>` that stands for the
+   database (skipped if `ENTRA_CLIENT_ID` is set or it already exists) and
+   sets it up:
+   - identifier URI `api://<client id>` and v2 access tokens;
+   - app roles `Database.Read` (read-only) and `Database.Write` (reads,
+     writes, schema changes), assignable to users, groups and applications;
+   - a delegated scope `access_as_user` that the explorer signs in with,
+     pre-authorized so people don't see a consent prompt;
+   - **assignment required** on its service principal: Entra issues tokens
+     for the database only to principals with one of the roles.
+2. Deploys the app with `auth=entra`:
+   - Easy Auth rejects requests without a valid token for the database
+     (`401`) before they reach the replica;
+   - the gateway in the container validates the token again (signature,
+     tenant, audience, expiry) and maps the role: `Database.Write` gets
+     read-write, `Database.Read` read-only, no role gets `403`.
+3. With `EXPLORER=true`, registers `https://<app>/_explorer/` as the sign-in
+   redirect.
+4. Assigns the roles.
+5. Prints the URL, the scope apps request (`api://<client id>/.default`) and
+   the explorer URL.
 
-To add or remove a caller later, run the script again with the new `CALLERS`
-(and the same `ENTRA_CLIENT_ID`). Switching back to `AUTH=token` turns Easy
-Auth off again.
+Creating app registrations is allowed for every user by default, unless your
+tenant turned it off; assigning roles needs you to own the app registration
+(the script's creator does) or an admin role. Otherwise ask an admin to run
+the script, or to create the registration and pass `ENTRA_CLIENT_ID`.
 
-### 4.3 Calling it yourself
+To grant or revoke access later: re-run the script with new
+`WRITERS`/`READERS` (it only adds), or manage it in the Entra admin center
+under *Enterprise applications → sqliteless-&lt;name&gt; → Users and groups*.
+Assigning roles to groups needs Microsoft Entra ID P1 or higher; on the free
+tier assign users directly. Switching back to `AUTH=token` turns Easy Auth
+off again.
 
-Your own `az login` is not a managed identity. Options, safest first:
+### 4.3 The explorer
 
-- Run ad-hoc queries from a caller that has an identity (a job, a
-  Container Apps console).
-- Create an app registration for yourself, add its client ID to `CALLERS`,
-  and sign in as it (`az login --service-principal`).
-- Deploy a second, token-mode database for development.
+With `EXPLORER=true` (or `explorer=true` in the template), the app serves a
+database explorer at `https://<app>/_explorer/`:
+
+- a list of tables and views, with paged data and structure (columns,
+  indexes, definition);
+- query tabs with results, timing, CSV download and history (kept in your
+  browser);
+- the same permissions as the API: readers can browse and run `select`s,
+  writers can change data and schema.
+
+In Entra mode you sign in with your Microsoft account; the explorer gets a
+token for `access_as_user` and calls the same API your app uses. Nothing to
+connect or configure. In token mode it asks for the token. Locally it is on
+by default at http://localhost:7775/_explorer/ (no sign-in).
+
+It is off by default in Azure. Turning it off removes the page, not any
+access: whoever has a role can still query the API.
+
+### 4.4 Calling it yourself from a terminal
+
+Your own `az login` token is for the Azure CLI, not for the database. Use the
+explorer, or a managed identity (a job or a Container Apps console), or
+token mode for a development database.
 
 ## 5. Connect your app
 
@@ -341,7 +381,9 @@ The app registration (Entra mode) is not in the resource group; delete it with
 | --- | --- | --- |
 | `restore` fails with `AuthorizationPermissionMismatch` on first deploy | role assignment still propagating | wait a few minutes, rerun `deploy.sh` |
 | `401` with a token (token mode) | wrong or old token | check the Container App secret `app-token` |
-| `401` in Entra mode | token for the wrong scope, wrong tenant, or caller not in `CALLERS` | request `api://<client id>/.default`; decode the token and compare `aud`, `iss`, `azp`/`appid` |
+| `401` in Entra mode | token for the wrong scope or tenant | apps request `api://<client id>/.default`; decode the token and compare `aud` and `iss` |
+| `403` in Entra mode, or sign-in error AADSTS50105 / AADSTS501051 | no `Database.Read`/`Database.Write` role | assign one (`WRITERS`/`READERS`, or the Entra admin center) |
+| explorer: `AADSTS50011` redirect URI mismatch | deployed without `EXPLORER=true` through the script, or the app's URL changed | re-run `deploy.sh` with `EXPLORER=true` |
 | `403` on writes | using the read-only token | use the read-write token |
 | first request times out | cold start of a large database | raise the client timeout; `MIN_REPLICAS=1`; bigger `SIZE` |
 | replica restarts with storage-exceeded events | database too big for the size's ephemeral disk | larger `SIZE`, or split the database |

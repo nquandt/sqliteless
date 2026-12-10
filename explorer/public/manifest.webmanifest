@@ -1,0 +1,10 @@
+{
+  "name": "sqliteless explorer",
+  "short_name": "sqliteless",
+  "start_url": "/_explorer/",
+  "scope": "/_explorer/",
+  "display": "standalone",
+  "background_color": "#0d1117",
+  "theme_color": "#1f6feb",
+  "icons": [{ "src": "/_explorer/icon.svg", "sizes": "any", "type": "image/svg+xml" }]
+}

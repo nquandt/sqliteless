@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,7 +29,18 @@ type Options struct {
 	Token      string // read-write bearer token ("app")
 	ReadToken  string // optional read-only bearer token ("reader")
 	Open       bool   // allow starting with no token (no auth): local development, or behind Easy Auth
-	ConfigFile string // a full quicSQL config to use instead of generating one
+	ConfigFile string // a full quicSQL config to use instead of generating one (no gateway)
+
+	Entra          *Entra // validate Entra tokens and map app roles (replaces Token/ReadToken)
+	Explorer       fs.FS  // serve the database explorer at /_explorer/ (nil: off)
+	InternalListen string // quicSQL's loopback address behind the gateway (127.0.0.1:7776)
+}
+
+func (o Options) internalListen() string {
+	if o.InternalListen != "" {
+		return o.InternalListen
+	}
+	return "127.0.0.1:7776"
 }
 
 var nameRE = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
@@ -37,6 +49,9 @@ var nameRE = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
 func Config(o Options) (string, error) {
 	if !nameRE.MatchString(o.DBName) {
 		return "", fmt.Errorf("database name %q: use lowercase letters, digits, - and _", o.DBName)
+	}
+	if o.Entra != nil && (o.Entra.ClientID == "" || o.Entra.TenantID == "") {
+		return "", errors.New("Entra mode needs SQLITELESS_ENTRA_CLIENT_ID and SQLITELESS_ENTRA_TENANT_ID")
 	}
 	if o.Token == "" && !o.Open {
 		return "", errors.New("set SQLITELESS_TOKEN (or SQLITELESS_OPEN=true for local development)")

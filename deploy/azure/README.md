@@ -12,7 +12,7 @@ Reference for the template and script. For a walkthrough start with
 | Log Analytics workspace | Container Apps environment logs |
 | Container Apps environment `cae-<name>` | Consumption plan |
 | Container App `ca-<name>` | init `restore` + main `sqlite` + sidecar `warden`, EmptyDir `/data`, external HTTPS ingress, min 0 / max 1 replica |
-| Auth config (Easy Auth) | on with `auth=entra`, off with `auth=token` |
+| Auth config (Easy Auth) | on with `auth=entra`, off with `auth=token`; explorer files excluded when `explorer=true` |
 
 ## Deploy
 
@@ -28,8 +28,9 @@ deploys, and prints the database URL and the token. Store the token; it is
 only kept as a Container App secret.
 
 Options: `NAME`, `ACR_NAME`, `TAG`, `SIZE` (`small` | `medium` | `large`),
-`MIN_REPLICAS` (`0` or `1`), `AUTH` (`token` | `entra`), and for Entra
-`CALLERS` and `ENTRA_CLIENT_ID` (see [Auth](#auth)).
+`MIN_REPLICAS` (`0` or `1`), `AUTH` (`token` | `entra`), `EXPLORER`
+(`true`), and for Entra `WRITERS`, `READERS`, `ASSIGN_ME` and
+`ENTRA_CLIENT_ID` (see [Auth](#auth)).
 
 ## Template parameters
 
@@ -39,10 +40,10 @@ Options: `NAME`, `ACR_NAME`, `TAG`, `SIZE` (`small` | `medium` | `large`),
 | `name` | `sqliteless` | resource prefix and Blob folder `db/<name>/<databaseName>` |
 | `acrName` | `''` | registry in the same resource group to pull from with the identity |
 | `auth` | `token` | `token` or `entra` |
+| `explorer` | `false` | serve the explorer at `/_explorer/` |
 | `appToken` | `''` | `auth=token`: read-write token, 16+ characters (required in that mode) |
 | `readToken` | `''` | `auth=token`: optional read-only token |
 | `entraClientId` | `''` | `auth=entra`: app registration representing the database API |
-| `entraAllowedClientIds` | `[]` | `auth=entra`: caller client IDs; empty admits nobody |
 | `entraTenantId` | current tenant | `auth=entra`: token issuer tenant |
 | `databaseName` | `app` | URL path and file name |
 | `size` | `small` | see below |
@@ -53,7 +54,10 @@ Options: `NAME`, `ACR_NAME`, `TAG`, `SIZE` (`small` | `medium` | `large`),
 | `logRetentionDays` | `30` | Log Analytics retention |
 
 Outputs: `url` (ends in `/<databaseName>/`), `storageAccount`, `containerApp`,
-`tokenScope` (Entra mode).
+`fqdn`, `tokenScope` (Entra mode), `explorerUrl` (explorer on).
+
+With `auth=entra` the template does not create the app registration or assign
+roles (Bicep can't without the Microsoft Graph extension); `deploy.sh` does.
 
 Or deploy the template directly with an image you already have:
 
@@ -145,23 +149,30 @@ are written to the server config. To rotate, redeploy with a new
 `SQLITELESS_TOKEN`; the old token stops working when the new revision takes
 over, so update callers at the same time.
 
-**`auth=entra`**. Container Apps built-in authentication (Easy Auth) sits in
-front of the container and quicSQL runs without its own auth
-(`SQLITELESS_OPEN=true`). Easy Auth returns `401` unless the request carries
-an Entra access token that
+**`auth=entra`**. Three checks, any of which is enough to keep a caller out:
 
-- is issued by `entraTenantId` (v2 issuer `https://login.microsoftonline.com/<tenant>/v2.0`),
-- has audience `entraClientId` or `api://<entraClientId>`,
-- comes from a client application in `entraAllowedClientIds`.
+1. Entra issues tokens for the database only to principals with a
+   `Database.Read` or `Database.Write` app role (assignment required on the
+   service principal; set by `deploy.sh`).
+2. Easy Auth returns `401` unless the request carries an access token issued
+   by `entraTenantId` (v2 issuer `https://login.microsoftonline.com/<tenant>/v2.0`)
+   with audience `entraClientId` or `api://<entraClientId>`.
+3. The gateway in the container validates the token again with Entra's
+   signing keys and maps the role: `Database.Write` → read-write,
+   `Database.Read` → read-only, none → `403`. It then calls quicSQL on
+   loopback with an internal token generated at startup.
 
-`deploy.sh` with `AUTH=entra` creates the app registration (if
-`ENTRA_CLIENT_ID` is unset), sets its identifier URI to
-`api://<client id>`, switches it to v2 tokens, and creates its service
-principal. Callers request `api://<client id>/.default` with their managed
-identity. Health probes reach the containers directly and need no token.
+`deploy.sh` with `AUTH=entra` creates and configures the app registration
+(roles, the explorer's `access_as_user` scope, v2 tokens, assignment
+required), adds the explorer's redirect URI, and assigns roles from
+`WRITERS`/`READERS` (and you, with `EXPLORER=true`). Apps request
+`api://<client id>/.default` with their managed identity. Health probes reach
+the containers directly and need no token.
 
-Not covered by Easy Auth: read-only callers (every allowed caller can write),
-and local runs (compose stays open or token).
+**Explorer** (`explorer=true`). Served by the gateway at `/_explorer/`. Its
+static files and `/_sqliteless/config` (the public sign-in settings) are
+excluded from Easy Auth so the page can load before sign-in; every data call
+still needs a token and a role.
 
 ## Cost
 

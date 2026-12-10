@@ -20,6 +20,8 @@ Azure Container Apps (Consumption plan + Blob).
                                  └──── EmptyDir /data ───────┘
 ```
 
+- **The gateway** (`warden serve`) is the front door: Entra sign-in and roles, and the
+  database explorer at `/_explorer/`.
 - **quicSQL** serves `/data/app.db` over Hrana (the libSQL protocol, so
   `@libsql/client` and the other libSQL SDKs work) and a plain JSON
   `/<db>/query` endpoint, with bearer-token auth.
@@ -81,18 +83,23 @@ It builds the image in your registry, deploys `deploy/azure/main.bicep`
 (storage account, managed identity, Container Apps environment and app), and
 prints the URL and the token. See [docs/setup.md](docs/setup.md).
 
-### Auth
+### Auth and the explorer
 
 quicSQL has built-in auth, but only static bearer tokens. Pick one:
 
 - `AUTH=token` (default): a read-write token (and optionally a read-only
   one). Works from anywhere.
-- `AUTH=entra`: Container Apps built-in authentication (Easy Auth) checks
-  Microsoft Entra tokens in front of the container, so Azure callers use their
-  managed identity and there is no secret to store or rotate.
+- `AUTH=entra`: Microsoft Entra ID. Apps use their managed identity, people
+  sign in with their Microsoft account, and the app roles `Database.Read` /
+  `Database.Write` decide who may read or write. No secret to store or
+  rotate. Easy Auth checks tokens at the edge; the gateway in the container
+  checks them again and applies the role.
+
+`EXPLORER=true` adds a database explorer at `https://<app>/_explorer/`
+(tables, data, structure, a query editor), behind the same sign-in and roles:
 
 ```bash
-AUTH=entra CALLERS=<caller managed identity client id> \
+AUTH=entra EXPLORER=true WRITERS=<app identity client id> \
   RESOURCE_GROUP=rg-sqliteless LOCATION=eastus ./deploy/azure/deploy.sh
 ```
 
@@ -135,14 +142,16 @@ Client notes:
 
 ## Configuration
 
-`warden serve` (main container):
+`warden serve` (main container: the gateway on `:7775`, quicSQL behind it on `127.0.0.1:7776`):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SQLITELESS_DB` | `app` | database name, the URL path |
 | `SQLITELESS_TOKEN` | | read-write token (16+ chars); required unless `SQLITELESS_OPEN=true` |
 | `SQLITELESS_READ_TOKEN` | | optional read-only token |
-| `SQLITELESS_OPEN` | | `true` serves without its own auth when no token is set: local runs, or behind Easy Auth |
+| `SQLITELESS_OPEN` | | `true` serves without auth when no token is set (local runs) |
+| `SQLITELESS_ENTRA_CLIENT_ID` / `SQLITELESS_ENTRA_TENANT_ID` | | Entra mode: validate tokens for this app registration and map its app roles |
+| `SQLITELESS_EXPLORER` | | `true` serves the explorer at `/_explorer/` |
 | `SQLITELESS_LISTEN` | `0.0.0.0:7775` | listen address |
 | `SQLITELESS_QUICSQL_CONFIG` | | use your own quicSQL config file instead |
 
@@ -163,7 +172,8 @@ Client notes:
 
 ## Repository
 
-- `warden/`: the Go binary (`serve`, `sqlite-init`, `sqlite-run`, lease, restore)
+- `warden/`: the Go binary (`serve` gateway, `sqlite-init`, `sqlite-run`, lease, restore)
+- `explorer/`: the database explorer web app (React), embedded into `warden`
 - `image/Dockerfile`: the single image (distroless, warden + quicSQL, about 70 MB)
 - `compose.yaml`: the local stack
 - `deploy/azure/`: Bicep and the deploy script

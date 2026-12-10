@@ -1,0 +1,3 @@
+# built explorer (image/Dockerfile builds it; `cd explorer && npm run build` locally)
+warden/explorer/dist/*
+!warden/explorer/dist/.gitkeep

@@ -12,6 +12,7 @@ laptop the same app code points at the compose stack, or straight at a file.
 ```mermaid
 flowchart LR
   dev(["You / an agent"])
+  team(["Your team<br/>(browser)"])
 
   subgraph laptop["Laptop"]
     direction TB
@@ -50,6 +51,7 @@ flowchart LR
 
   dev --> code
   dev -- "deploy.sh" --> dbs
+  team -- "/_explorer/<br/>Microsoft sign-in" --> dbA
 ```
 
 ## 2. What one deployment creates
@@ -69,7 +71,7 @@ flowchart TB
       ingress["Ingress (TLS)<br/>+ Easy Auth if AUTH=entra"]
       subgraph caapp["Container App ca-&lt;name&gt; (0..1 replica)"]
         init["init: restore<br/>warden sqlite-init"]
-        main["main: sqlite<br/>quicSQL :7775"]
+        main["main: sqlite<br/>gateway :7775 (Entra roles, /_explorer/)<br/>→ quicSQL 127.0.0.1:7776"]
         side["sidecar: warden<br/>warden sqlite-run"]
         disk[("EmptyDir /data<br/>app.db")]
       end
@@ -174,4 +176,57 @@ flowchart LR
   db -- "Litestream, while active" --> l0
   l0 -- "compaction" --> l1 --> snap
   snap & l1 & l0 -- "parallel restore on start" --> db
+```
+
+## 7. Sign-in and roles (`AUTH=entra`)
+
+People sign in to the explorer with their Microsoft account; apps use their
+managed identity. Both end up with the same kind of token, and the app roles
+in it decide what they may do.
+
+```mermaid
+sequenceDiagram
+  autonumber
+  participant P as Person (explorer in browser)
+  participant A as Your app (managed identity)
+  participant E as Microsoft Entra ID
+  participant EA as Easy Auth (edge)
+  participant G as Gateway (in container)
+  participant Q as quicSQL
+
+  P->>G: GET /_explorer/ and /_sqliteless/config (no token needed)
+  P->>E: sign in (MSAL, code + PKCE), scope access_as_user
+  E-->>P: access token, roles: [Database.Read]
+  Note over E: only issued if the person (or their group) has a role
+  A->>E: token for api://<id>/.default (managed identity)
+  E-->>A: access token, roles: [Database.Write]
+  P->>EA: POST /app/query, Bearer token
+  EA->>EA: valid signature, tenant, audience? else 401
+  EA->>G: forward
+  G->>G: validate again, read roles
+  alt Database.Write
+    G->>Q: internal read-write token
+  else Database.Read
+    G->>Q: internal read-only token (writes get 403 from quicSQL)
+  else no role
+    G-->>P: 403
+  end
+  Q-->>P: result
+```
+
+Who gets which role is managed in Entra ID (`deploy.sh` `WRITERS`/`READERS`,
+or *Enterprise applications → sqliteless-&lt;name&gt; → Users and groups*):
+
+```mermaid
+flowchart LR
+  subgraph entra["Entra ID: app registration sqliteless-&lt;name&gt;"]
+    rr["Database.Read"]
+    rw["Database.Write"]
+  end
+  g1(["Group: analysts"]) --> rr
+  u1(["alice@contoso.com"]) --> rw
+  mi1(["Managed identity: web app"]) --> rw
+  mi2(["Managed identity: reporting job"]) --> rr
+  rr --> lvlr["quicSQL read-only:<br/>select, explorer browse"]
+  rw --> lvlw["quicSQL read-write:<br/>insert/update/delete, DDL"]
 ```

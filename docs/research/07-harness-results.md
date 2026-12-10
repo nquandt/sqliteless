@@ -150,3 +150,9 @@ The same SQLite scenarios against the product image (`image/Dockerfile`,
 Cold start is 0.4–1.2 s slower than the harness-image run above. The restore
 itself (`init_ms` 0.5 / 1.0 / 4.2 s) dominates at 1 GB; run-to-run noise on
 this sandbox is of the same order, so this was not chased further.
+
+## Through the gateway
+
+After `warden serve` became a gateway in front of quicSQL (Entra roles, the
+explorer), the same image again: rollout 764 acked, 0 lost; crash 2 lost
+(24 ms window), recovery 14.8 s; cold start 100 MB ready in 1.5 s.

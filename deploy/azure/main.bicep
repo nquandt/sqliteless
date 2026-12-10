@@ -28,11 +28,14 @@ param acrName string = ''
 
 @description('''Who may connect.
 token: quicSQL's built-in bearer tokens (appToken, readToken). Works from anywhere.
-entra: Container Apps built-in authentication (Easy Auth) validates Microsoft Entra
-tokens in front of quicSQL; no shared secret. Callers are the managed identities or
-app registrations listed in entraAllowedClientIds; all of them get read-write.''')
+entra: Microsoft Entra ID. Container Apps built-in authentication (Easy Auth) checks
+the token in front of the app, and the sqliteless gateway checks it again and maps the
+app roles Database.Read / Database.Write to read-only / read-write. No shared secret.''')
 @allowed(['token', 'entra'])
 param auth string = 'token'
+
+@description('Serve the database explorer web app at https://<app>/_explorer/. With auth=entra people sign in with their Entra account and need a Database.Read or Database.Write role.')
+param explorer bool = false
 
 @description('auth=token: bearer token for read-write access (principal "app"), at least 16 characters.')
 @secure()
@@ -44,9 +47,6 @@ param readToken string = ''
 
 @description('auth=entra: application (client) ID of the app registration that represents this database API.')
 param entraClientId string = ''
-
-@description('auth=entra: client IDs of the managed identities / apps allowed to connect. Empty lets nobody in.')
-param entraAllowedClientIds array = []
 
 @description('auth=entra: Entra tenant that issues the tokens.')
 param entraTenantId string = tenant().tenantId
@@ -188,8 +188,10 @@ var tokenSecrets = !useTokens ? [] : concat(
   empty(readToken) ? [] : [{ name: 'read-token', value: readToken }]
 )
 var tokenEnv = !useTokens
-  // Easy Auth rejects unauthenticated requests before they reach quicSQL.
-  ? [{ name: 'SQLITELESS_OPEN', value: 'true' }]
+  ? [
+      { name: 'SQLITELESS_ENTRA_CLIENT_ID', value: entraClientId }
+      { name: 'SQLITELESS_ENTRA_TENANT_ID', value: entraTenantId }
+    ]
   : concat(
       [{ name: 'SQLITELESS_TOKEN', secretRef: 'app-token' }],
       empty(readToken) ? [] : [{ name: 'SQLITELESS_READ_TOKEN', secretRef: 'read-token' }]
@@ -241,6 +243,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           env: concat([
             { name: 'SQLITELESS_DB', value: databaseName }
             { name: 'WARDEN_DB', value: dbPath }
+            { name: 'SQLITELESS_EXPLORER', value: string(explorer) }
           ], tokenEnv)
           resources: mainResources
           volumeMounts: dataMount
@@ -296,17 +299,34 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
   }
 }
 
-// Built-in authentication (Easy Auth): validates Entra access tokens issued
-// for entraClientId and lets through only the listed caller applications.
+// The explorer's static files (fixed names, see explorer/vite.config.ts) and its
+// sign-in settings must load before anyone has a token.
+var explorerPaths = [
+  '/_explorer'
+  '/_explorer/'
+  '/_explorer/index.html'
+  '/_explorer/assets/app.js'
+  '/_explorer/assets/app.css'
+  '/_explorer/icon.svg'
+  '/_explorer/manifest.webmanifest'
+  '/_sqliteless/config'
+]
+
+// Built-in authentication (Easy Auth): rejects requests without a valid Entra
+// access token for entraClientId before they reach the replica. Who may do
+// what is decided by app roles, checked by the gateway in the container and by
+// Entra itself (the service principal requires a role assignment).
 // Always deployed, and disabled for auth=token, so switching back from entra
-// turns it off instead of leaving the old config in place. Probes go straight
-// to the containers and are not affected.
+// turns it off. Probes go straight to the containers and are not affected.
 resource easyAuth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = {
   parent: app
   name: 'current'
   properties: {
     platform: { enabled: !useTokens }
-    globalValidation: { unauthenticatedClientAction: 'Return401' }
+    globalValidation: {
+      unauthenticatedClientAction: 'Return401'
+      excludedPaths: explorer ? explorerPaths : []
+    }
     identityProviders: useTokens ? {} : {
       azureActiveDirectory: {
         enabled: true
@@ -316,10 +336,6 @@ resource easyAuth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = {
         }
         validation: {
           allowedAudiences: [entraClientId, 'api://${entraClientId}']
-          defaultAuthorizationPolicy: {
-            // Fail closed: an empty list would otherwise admit any app in the tenant.
-            allowedApplications: empty(entraAllowedClientIds) ? ['00000000-0000-0000-0000-000000000000'] : entraAllowedClientIds
-          }
         }
       }
     }
@@ -330,5 +346,8 @@ resource easyAuth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = {
 output url string = 'https://${app.properties.configuration.ingress.fqdn}/${databaseName}/'
 output storageAccount string = storage.name
 output containerApp string = app.name
-@description('auth=entra: the scope callers request a token for.')
+@description('auth=entra: the scope apps request a token for with their managed identity.')
 output tokenScope string = useTokens ? '' : 'api://${entraClientId}/.default'
+@description('The explorer, when enabled.')
+output explorerUrl string = explorer ? 'https://${app.properties.configuration.ingress.fqdn}/_explorer/' : ''
+output fqdn string = app.properties.configuration.ingress.fqdn

@@ -1,4 +1,7 @@
 *
 !warden/
 !image/
+!explorer/
 warden/**/*_test.go
+warden/explorer/dist/
+explorer/node_modules/
