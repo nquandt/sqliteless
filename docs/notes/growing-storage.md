@@ -24,9 +24,9 @@ doesn't publish the numbers). See also the table in
      share (a small fixed monthly cost; the provisioned v2 minimum was 32 GiB);
      check whether NFS mounts are GA;
    - SQLite on NFS: byte-range locking and the WAL's shared memory with
-     quicSQL and the warden gate in separate containers; latency per
+     quicSQL and the warden gate in separate processes; latency per
      uncached page read and per commit;
-   - the file survives scale-to-zero, so the init container could skip the
+   - the file survives scale-to-zero, so the start could skip the
      restore when the file is already at the position in Blob: cold start
      would stop growing with database size;
    - keep Litestream to Blob for backups and point-in-time history.
@@ -41,8 +41,7 @@ doesn't publish the numbers). See also the table in
 
 ## Related cost and size knobs
 
-- A smaller replica (0.25 vCPU for the server + 0.25 for the sidecar) halves
-  the compute cost for small databases; untested for restore speed.
-- Merging the sidecar into the main process would allow a 0.25 vCPU replica.
+- The replica is one container now, so the smallest size is 0.25 vCPU /
+  0.5 GiB (`xsmall`); about 25 s per GiB to restore at that size.
 - The lease renewal interval (2 s) drives most blob transactions while a
   replica runs; 5 s would cut them by 60%.

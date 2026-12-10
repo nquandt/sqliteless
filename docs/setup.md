@@ -20,15 +20,12 @@ You need Docker with Compose.
 docker compose up -d --build
 ```
 
-This starts four containers from one image, the same roles a replica has in
-Azure:
+This starts two containers, the same shape as in Azure:
 
 | Service | Azure equivalent | Does |
 | --- | --- | --- |
 | `azurite` | Blob Storage | local blob emulator |
-| `restore` | init container | takes the lease, restores `/data/app.db` from Blob, exits |
-| `sqlite` | main container | quicSQL on `localhost:7775`, database `app` |
-| `warden` | sidecar | keeps the lease, streams changes to Blob, hands over on stop |
+| `sqlite` | the Container App's one container | takes the lease and restores `/data/app.db` from Blob, then serves it on `localhost:7775` (database `app`), streams changes to Blob, and hands over on stop |
 
 Try it:
 
@@ -119,7 +116,7 @@ curl -s -H "Authorization: Bearer $SQLITELESS_TOKEN" "${URL}query" -d '{"sql":"s
 ```
 
 The first call after deploy or idle takes a few seconds (cold start). If it
-fails with a storage authorization error in the `restore` container, the role
+fails to restore with a storage authorization error, the role
 assignment was still propagating: wait a few minutes and run the script
 again.
 
@@ -323,8 +320,8 @@ def query(sql, *args):
 
 ## 6. Operate it
 
-**Deploy a new version.** Run `deploy.sh` again (new `TAG`). The new replica's
-init container breaks the blob lease; the old replica stops taking writes,
+**Deploy a new version.** Run `deploy.sh` again (new `TAG`). The new replica
+breaks the blob lease as it starts; the old replica stops taking writes,
 uploads its last changes, hands over and exits. Acknowledged writes are never
 lost in a rollout.
 
@@ -354,8 +351,8 @@ ContainerAppConsoleLogs_CL
 | order by TimeGenerated desc
 ```
 
-`restore` logs the restore time and size, `warden` logs lease events and
-hand-overs (`handed over … total_ms=…`).
+The `sqlite` container logs the restore time and size (`init done`), lease
+events, and hand-overs (`handed over … total_ms=…`).
 
 **Rotate the token (token mode).** Redeploy with a new `SQLITELESS_TOKEN`.
 The old token stops working when the new revision takes over, so update
@@ -379,7 +376,7 @@ The app registration (Entra mode) is not in the resource group; delete it with
 
 | Symptom | Likely cause | Fix |
 | --- | --- | --- |
-| `restore` fails with `AuthorizationPermissionMismatch` on first deploy | role assignment still propagating | wait a few minutes, rerun `deploy.sh` |
+| restore fails with `AuthorizationPermissionMismatch` on first deploy | role assignment still propagating | wait a few minutes, rerun `deploy.sh` |
 | `401` with a token (token mode) | wrong or old token | check the Container App secret `app-token` |
 | `401` in Entra mode | token for the wrong scope or tenant | apps request `api://<client id>/.default`; decode the token and compare `aud` and `iss` |
 | `403` in Entra mode, or sign-in error AADSTS50105 / AADSTS501051 | no `Database.Read`/`Database.Write` role | assign one (`WRITERS`/`READERS`, or the Entra admin center) |
@@ -387,5 +384,5 @@ The app registration (Entra mode) is not in the resource group; delete it with
 | `403` on writes | using the read-only token | use the read-write token |
 | first request times out | cold start of a large database | raise the client timeout; `MIN_REPLICAS=1`; bigger `SIZE` |
 | replica restarts with storage-exceeded events | database too big for the size's ephemeral disk | larger `SIZE`, or split the database |
-| new revision stuck in `restore` | old replica did not hand over (crashed) | it takes the lease after it expires (15 s); check `warden` logs |
+| new revision not ready for 15 s or more | old replica did not hand over (crashed) | it takes the lease after it expires (15 s); check the old replica's logs |
 | `sqlite` exits: `set SQLITELESS_TOKEN` | deployed with `auth=token` and no `appToken` | pass a token |

@@ -49,8 +49,14 @@ type Config struct {
 	SyncInterval time.Duration
 	HealthAddr   string        // :7790
 	DrainWait    time.Duration // how long to hold the gate for the app to exit
-	L0Retention  time.Duration // how long L0 files outlive their compaction into L1 (local disk)
-	Log          *slog.Logger
+
+	// StopApp, when set, stops the database server and returns once it has
+	// exited. The single-container mode (warden serve) sets it: after the
+	// handover the server must go before the gate can let go. In the sidecar
+	// mode the platform stops the app container instead.
+	StopApp     func()
+	L0Retention time.Duration // how long L0 files outlive their compaction into L1 (local disk)
+	Log         *slog.Logger
 }
 
 func (c Config) leaseIDPath() string {
@@ -358,7 +364,8 @@ func (g *gate) release(timeout time.Duration) {
 	}
 }
 
-// Run is the sidecar.
+// Run keeps the lease and replicates until ctx ends or the lease is broken,
+// then hands over. It is the sidecar, or part of warden serve.
 func Run(ctx context.Context, c Config) error {
 	idb, err := os.ReadFile(c.leaseIDPath())
 	if err != nil {
@@ -425,29 +432,46 @@ func Run(ctx context.Context, c Config) error {
 	go held.Keep(kctx, events)
 
 	// handOver fences, syncs, records the position, and releases.
+	//
+	// The final sync gets the whole drain budget: Store.Close first stops
+	// compaction (so a big compaction can't starve the last upload of CPU or
+	// bandwidth), then retries the replica sync until the budget runs out. The
+	// handover is only recorded if Blob has every transaction; otherwise the
+	// lease is kept until it expires, the error is logged, and the writes
+	// after the replica's position exist only on this replica's disk.
 	handOver := func(reason string) error {
 		t0 := time.Now()
 		setState("draining:" + reason)
-		cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		budget := c.DrainWait - 5*time.Second
+		if budget < 15*time.Second {
+			budget = 15 * time.Second
+		}
+		cctx, cancel := context.WithTimeout(context.Background(), budget)
 		defer cancel()
 		if err := g.Close(cctx); err != nil {
 			c.Log.Error("gate", "err", err)
 		}
 		gateMS := time.Since(t0).Milliseconds()
 		c.Log.Info("handoff step", "step", "gate-closed", "ms", gateMS)
-		if err := db.SyncAndWait(cctx); err != nil {
-			c.Log.Error("final sync", "err", err)
+
+		if dl, ok := cctx.Deadline(); ok {
+			store.SetShutdownSyncTimeout(time.Until(dl))
+		}
+		closeErr := store.Close(cctx)
+		local, _ := db.Pos()
+		replicated := db.Replica.Pos()
+		c.Log.Info("handoff step", "step", "synced", "txid", local.TXID.String(),
+			"replica_txid", replicated.TXID.String(), "ms", time.Since(t0).Milliseconds())
+		if replicated.TXID < local.TXID {
 			setState("failed")
-			return err
+			c.Log.Error("final sync incomplete: not handing over", "err", closeErr,
+				"local_txid", local.TXID.String(), "replica_txid", replicated.TXID.String())
+			return fmt.Errorf("final sync: blob has %s, local %s: %v", replicated.TXID, local.TXID, closeErr)
 		}
-		pos, _ := db.Pos()
-		c.Log.Info("handoff step", "step", "synced", "txid", pos.TXID.String(), "ms", time.Since(t0).Milliseconds())
-		if err := store.Close(cctx); err != nil {
-			c.Log.Warn("close litestream", "err", err)
+		if closeErr != nil {
+			c.Log.Warn("close litestream", "err", closeErr)
 		}
-		pos2, _ := db.Pos()
-		c.Log.Info("handoff step", "step", "litestream-closed", "txid", pos2.TXID.String(), "ms", time.Since(t0).Milliseconds())
-		if err := lc.WriteHandoff(cctx, lease.Handoff{Owner: c.Owner, Position: pos.TXID.String(), At: time.Now(), Clean: true}); err != nil {
+		if err := lc.WriteHandoff(cctx, lease.Handoff{Owner: c.Owner, Position: replicated.TXID.String(), At: time.Now(), Clean: true}); err != nil {
 			c.Log.Error("write handoff", "err", err)
 		}
 		stopKeep()
@@ -455,9 +479,17 @@ func Run(ctx context.Context, c Config) error {
 			c.Log.Warn("release", "err", err)
 		}
 		setState("handed-over")
-		c.Log.Info("handed over", "reason", reason, "txid", pos.TXID.String(),
+		c.Log.Info("handed over", "reason", reason, "txid", replicated.TXID.String(),
 			"gate_ms", gateMS, "total_ms", time.Since(t0).Milliseconds())
 		return nil
+	}
+
+	// release lets the gate go once the server has exited.
+	release := func() {
+		if c.StopApp != nil {
+			c.StopApp()
+		}
+		g.release(c.DrainWait)
 	}
 
 	select {
@@ -465,12 +497,13 @@ func Run(ctx context.Context, c Config) error {
 		switch ev {
 		case lease.HandoffRequested:
 			if err := handOver("lease-break"); err != nil {
+				release()
 				return err
 			}
 			// Keep serving reads (gate stays closed) until the platform stops us,
 			// then hold the gate until the app has exited.
 			<-ctx.Done()
-			g.release(c.DrainWait)
+			release()
 			return nil
 		case lease.Lost:
 			// Someone else may already be writing: no final sync, stop at once.
@@ -481,12 +514,12 @@ func Run(ctx context.Context, c Config) error {
 			_ = db.Replica.Stop(true)
 			c.Log.Error("lease lost: gate closed, replication stopped")
 			<-ctx.Done()
-			g.release(c.DrainWait)
+			release()
 			return errors.New("lease lost")
 		}
 	case <-ctx.Done():
 		err := handOver("sigterm")
-		g.release(c.DrainWait)
+		release()
 		return err
 	}
 	return nil

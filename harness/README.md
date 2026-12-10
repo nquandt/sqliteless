@@ -6,11 +6,16 @@ cold start, rollout handoff, crash loss.
 
 ## What a "replica" is here
 
-Container Apps runs a replica as an init container, a main container and a
-sidecar that share a network namespace and a replica-scoped volume. The
-harness does the same with plain `docker run`, plus a `<name>-pod` container
-that only holds the network namespace, so the namespace outlives the main
-container the way a Container Apps pod's does:
+A Container Apps replica is one or more containers that share a network
+namespace and a replica-scoped volume. The harness does the same with plain
+`docker run`, plus a `<name>-pod` container that only holds the network
+namespace, so the namespace outlives the containers the way a Container Apps
+pod's does.
+
+The SQLite track runs the product's layout by default: one container,
+`warden serve` with Blob configured, which restores, serves, replicates and
+hands over in one process. `LAYOUT=sidecar` runs the older three-container
+layout below, which the Postgres track always uses:
 
 | Role | SQLite track (`sqliteless-sqlite`) | Postgres track (`sqliteless-pg`) |
 | --- | --- | --- |
@@ -22,12 +27,12 @@ Both share `warden/lease`: an Azure blob lease per database. A new replica
 **breaks** the lease to ask for a handoff; the old one fences writes, syncs,
 records its position in `<prefix>/lease.handoff.json`, and releases.
 
-A stop sends SIGTERM to every container of the replica at once, so the main
-process must not finish before the sidecar has handed over:
+A stop must not let the server accept a write after the handover position:
 
 - SQLite: the gate is a child process holding `BEGIN IMMEDIATE`; it stays until
   no other process has the database open, so quicSQL cannot commit a queued
-  write after the handoff position.
+  write after the handoff position. In one container warden also stops
+  quicSQL itself before letting the gate go.
 - Postgres: `warden pg-wrap` is the main container's PID 1. On SIGTERM it waits
   for the sidecar's `.warden-released` marker (up to `WARDEN_STOP_WAIT`, 50 s)
   before it asks Postgres for a fast shutdown, so the fence, the WAL switch and
@@ -42,6 +47,9 @@ cd harness
 ./build.sh                 # product image (image/Dockerfile, :debug base) + pg research image
 (cd driver && npm install)
 ./run.sh sqlite rollout    # or: crash | chain | coldstart <MB> | all
+LAYOUT=sidecar ./run.sh sqlite rollout              # three-container layout
+RES_MAIN="--cpus 0.25 --memory 512m" ./run.sh sqlite rollout   # replica size
+Q_TIMEOUT=180 ./run.sh sqlite coldstart 1000        # slow seeding at small sizes
 ./run.sh pg rollout
 ```
 

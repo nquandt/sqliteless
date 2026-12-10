@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Replica lifecycle for the harness. A "replica" is what Container Apps runs
-# as one replica: an init container, the main container, and a sidecar that
-# shares the main container's network and a replica-scoped volume.
+# as one replica: for SQLite one container (or, with LAYOUT=sidecar, an init
+# container, the main container, and a sidecar sharing its network and a
+# replica-scoped volume).
 #
 #   <track>_up   NAME HOSTPORT   start a replica (blocks until it serves)
 #   replica_stop NAME            SIGTERM main + sidecar together (graceful)
@@ -61,9 +62,30 @@ sqlite_q() { # HOSTPORT SQL
   curl -sf -m "${Q_TIMEOUT:-5}" "http://127.0.0.1:$1/app/query" -d "{\"sql\":\"$2\"}"
 }
 
+# LAYOUT=single (default): one container runs `warden serve` with Blob set,
+# which restores, serves, replicates and hands over in one process.
+# LAYOUT=sidecar: init container + main (`serve`) + sidecar (`sqlite-run`).
+#
 # Optional replica size, as docker flags, e.g. RES_MAIN="--cpus 0.25 --memory 512m".
-# The init container gets RES_MAIN, like the main container in Container Apps.
+# RES_MAIN applies to the single container (or to init + main); RES_SIDE to
+# the sidecar.
 sqlite_up() { # NAME HOSTPORT
+  if [ "${LAYOUT:-single}" = sidecar ]; then sqlite_up_sidecar "$@"; return; fi
+  local n=$1 port=$2 t0; t0=$(now_ms)
+  docker volume create "vol-$n" >/dev/null
+  pod_up "$n" "$port" 7775
+  # shellcheck disable=SC2046
+  docker run -d --name "$n" --network "container:$n-pod" ${RES_MAIN:-} -v "vol-$n:/data" $(common_env "$n") \
+    -e WARDEN_PREFIX="db/$RUN/app" -e SQLITELESS_OPEN=true sqliteless-sqlite serve >/dev/null
+  wait_until 600 docker_logs_has "$n" "init done" || { log "$n init failed"; docker logs "$n" 2>&1 | tail -5 >&2; return 1; }
+  local t_init; t_init=$(now_ms)
+  wait_until 60 sqlite_q "$port" "SELECT 1" || { log "$n never served"; return 1; }
+  local t_ready; t_ready=$(now_ms)
+  echo "{\"replica\":\"$n\",\"layout\":\"single\",\"init_ms\":$((t_init - t0)),\"ready_ms\":$((t_ready - t0))}"
+}
+docker_logs_has() { docker logs "$1" 2>&1 | grep -q "$2"; }
+
+sqlite_up_sidecar() { # NAME HOSTPORT
   local n=$1 port=$2 t0; t0=$(now_ms)
   docker volume create "vol-$n" >/dev/null
   # shellcheck disable=SC2046
@@ -78,7 +100,7 @@ sqlite_up() { # NAME HOSTPORT
     -e WARDEN_PREFIX="db/$RUN/app" sqliteless-sqlite sqlite-run >/dev/null
   wait_until 60 sqlite_q "$port" "SELECT 1" || { log "$n never served"; return 1; }
   local t_ready; t_ready=$(now_ms)
-  echo "{\"replica\":\"$n\",\"init_ms\":$((t_init - t0)),\"ready_ms\":$((t_ready - t0))}"
+  echo "{\"replica\":\"$n\",\"layout\":\"sidecar\",\"init_ms\":$((t_init - t0)),\"ready_ms\":$((t_ready - t0))}"
 }
 
 # ---------- Postgres track (postgres + WAL-G + warden) ----------
@@ -132,7 +154,7 @@ replica_kill() { docker kill -s KILL "$1-warden" "$1" >/dev/null 2>&1; }
 replica_logs() { # NAME   (per run, so a later cleanup never overwrites them)
   docker inspect "$1" >/dev/null 2>&1 || return 0
   docker logs "$1" > "$OUT/$RUN-$1-main.log" 2>&1
-  docker logs "$1-warden" > "$OUT/$RUN-$1-warden.log" 2>&1
+  docker inspect "$1-warden" >/dev/null 2>&1 && docker logs "$1-warden" > "$OUT/$RUN-$1-warden.log" 2>&1
 }
 replica_rm() {
   replica_logs "$1" 2>/dev/null

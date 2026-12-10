@@ -1,8 +1,9 @@
 // sqliteless on Azure: one SQLite database served over HTTP (Hrana + JSON)
 // from a scale-to-zero Container App, durable in Azure Blob Storage.
 //
-//   replica = init container (restore) + quicSQL + warden sidecar (Litestream,
-//             blob lease, write gate), sharing a replica-scoped EmptyDir volume
+//   replica = one container running `warden serve`: restore from Blob, take the
+//             blob lease, serve with quicSQL behind the gateway, replicate with
+//             Litestream, and on SIGTERM fence, sync and hand over
 //
 // Single writer: maxReplicas is fixed at 1 and revisions are single-mode. A new
 // revision's replica breaks the blob lease; the old one fences, syncs, hands
@@ -54,11 +55,12 @@ param entraTenantId string = tenant().tenantId
 @description('Database name: the URL path (https://<app>/<databaseName>/) and the file name.')
 param databaseName string = 'app'
 
-@description('''Replica size. Ephemeral disk (database + recent changes) grows with vCPU:
-small 0.75 vCPU, medium 1.25 vCPU, large 2 vCPU in total. Keep the database well
-under the replica's ephemeral storage (about 4 GiB at <= 1 vCPU, 8 GiB above).''')
-@allowed(['small', 'medium', 'large'])
-param size string = 'small'
+@description('''Replica size: xsmall 0.25 vCPU / 0.5 GiB, small 0.5 / 1, medium 1 / 2,
+large 2 / 4. Ephemeral disk (database + recent changes) grows with vCPU: keep the
+database well under it (about 4 GiB at <= 1 vCPU, 8 GiB above). See
+docs/research/07-harness-results.md for cold starts by size.''')
+@allowed(['xsmall', 'small', 'medium', 'large'])
+param size string = 'xsmall'
 
 @description('0 scales to zero when idle (cold start = restore from Blob). 1 keeps one replica warm.')
 @allowed([0, 1])
@@ -77,16 +79,14 @@ param storageAccountName string = 'st${uniqueString(resourceGroup().id, name)}'
 
 param logRetentionDays int = 30
 
-// vCPU / memory per container. Every total below (app containers, and app +
-// init container) is a valid Consumption combination (0.25 vCPU steps, 2 GiB
-// per vCPU), whether or not the platform counts the init container.
+// vCPU / memory of the one container (valid Consumption combinations).
 var sizes = {
-  small: { main: { cpu: json('0.5'), memory: '1Gi' } }
-  medium: { main: { cpu: json('1.0'), memory: '2Gi' } }
-  large: { main: { cpu: json('1.75'), memory: '3.5Gi' } }
+  xsmall: { cpu: json('0.25'), memory: '0.5Gi' }
+  small: { cpu: json('0.5'), memory: '1Gi' }
+  medium: { cpu: json('1.0'), memory: '2Gi' }
+  large: { cpu: json('2.0'), memory: '4Gi' }
 }
-var mainResources = sizes[size].main
-var sidecarResources = { cpu: json('0.25'), memory: '0.5Gi' }
+var resources = sizes[size]
 
 var blobContainer = 'sqliteless'
 var dbPath = '/data/${databaseName}.db'
@@ -170,7 +170,7 @@ resource environment 'Microsoft.App/managedEnvironments@2024-03-01' = {
   }
 }
 
-// Storage settings for the init container and the sidecar.
+// Storage settings: with these set, `warden serve` runs the whole replica.
 var storageEnv = [
   { name: 'AZURE_STORAGE_ACCOUNT', value: storage.name }
   { name: 'AZURE_BLOB_ENDPOINT', value: storage.properties.primaryEndpoints.blob }
@@ -222,64 +222,37 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
       registries: empty(acrName) ? [] : [{ server: acr!.properties.loginServer, identity: identity.id }]
     }
     template: {
-      // SIGTERM reaches every container at once; the sidecar needs time to
-      // fence, sync the last writes to Blob, and release the lease.
+      // On SIGTERM the container fences writes, syncs the last ones to Blob,
+      // records the handover and releases the lease (WARDEN_DRAIN_WAIT).
       terminationGracePeriodSeconds: 60
-      initContainers: [
-        {
-          name: 'restore'
-          image: image
-          args: ['sqlite-init']
-          env: storageEnv
-          resources: mainResources
-          volumeMounts: dataMount
-        }
-      ]
       containers: [
         {
           name: 'sqlite'
           image: image
           args: ['serve']
-          env: concat([
+          env: concat(storageEnv, [
             { name: 'SQLITELESS_DB', value: databaseName }
-            { name: 'WARDEN_DB', value: dbPath }
             { name: 'SQLITELESS_EXPLORER', value: string(explorer) }
           ], tokenEnv)
-          resources: mainResources
+          resources: resources
           volumeMounts: dataMount
           probes: [
             {
-              type: 'Startup'
-              httpGet: { path: '/_health', port: 7775 }
-              periodSeconds: 1
-              failureThreshold: 60
-            }
-            {
-              type: 'Liveness'
-              httpGet: { path: '/_health', port: 7775 }
-              periodSeconds: 10
-            }
-            {
-              // The sidecar's view: lease held, replicating, gate open.
+              // Not ready while restoring, while another replica still holds the
+              // lease, or while handing over.
               type: 'Readiness'
               httpGet: { path: '/ready', port: 7790 }
-              periodSeconds: 2
+              periodSeconds: 1
               failureThreshold: 2
             }
-          ]
-        }
-        {
-          name: 'warden'
-          image: image
-          args: ['sqlite-run']
-          env: storageEnv
-          resources: sidecarResources
-          volumeMounts: dataMount
-          probes: [
             {
+              // The server only listens once the restore is done: give a large
+              // database time (about 25 s per GiB at xsmall, measured).
               type: 'Liveness'
-              httpGet: { path: '/health', port: 7790 }
+              httpGet: { path: '/_health', port: 7775 }
+              initialDelaySeconds: 60
               periodSeconds: 10
+              failureThreshold: 10
             }
           ]
         }

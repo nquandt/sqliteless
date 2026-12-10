@@ -17,9 +17,11 @@ Azure Container Apps (Consumption plan + Blob).
             HTTPS (Hrana / JSON)                 Blob Storage
  app(s) ───────────────────────▶ Container App ◀──────────────▶  db/<name>/app/
                                  ┌──────────────────────────┐    ├─ ltx/…     (Litestream)
-                                 │ init     warden sqlite-init   └─ lease blob (one writer)
-                                 │ main     quicSQL  :7775   │
-                                 │ sidecar  warden sqlite-run│
+                                 │ one container            │    └─ lease blob (one writer)
+                                 │  warden serve  :7775     │
+                                 │   ├ gateway (auth, /_explorer/)
+                                 │   ├ quicSQL   127.0.0.1:7776
+                                 │   └ restore, lease, Litestream
                                  └──── EmptyDir /data ───────┘
 ```
 
@@ -28,12 +30,15 @@ Azure Container Apps (Consumption plan + Blob).
 - **quicSQL** serves `/data/app.db` over Hrana (the libSQL protocol, so
   `@libsql/client` and the other libSQL SDKs work) and a plain JSON
   `/<db>/query` endpoint, with bearer-token auth.
-- **warden** (this repo) owns durability:
-  - `sqlite-init` takes the blob lease and restores the database from Blob,
-    decoding the Litestream files in parallel.
-  - `sqlite-run` keeps the lease and streams changes to Blob (Litestream,
-    about once a second). On stop it fences writes, syncs, and hands the
-    lease to the next replica.
+- **warden** (this repo) owns durability, in the same process:
+  - on start it takes the blob lease and restores the database from Blob,
+    decoding the Litestream files in parallel, before the server listens;
+  - while running it keeps the lease and streams changes to Blob (Litestream,
+    about once a second);
+  - on stop it fences writes, syncs, stops the server, and hands the lease to
+    the next replica.
+  - The same steps can run as an init container and a sidecar instead
+    (`sqlite-init` / `sqlite-run`, see [Configuration](#configuration)).
 - **One writer.** The blob lease is the lock: max one replica, and a new
   revision takes over from the old one without losing acknowledged writes.
 
@@ -145,7 +150,7 @@ Client notes:
 
 ## Configuration
 
-`warden serve` (main container: the gateway on `:7775`, quicSQL behind it on `127.0.0.1:7776`):
+`warden serve` (the gateway on `:7775`, quicSQL behind it on `127.0.0.1:7776`):
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -158,7 +163,12 @@ Client notes:
 | `SQLITELESS_LISTEN` | `0.0.0.0:7775` | listen address |
 | `SQLITELESS_QUICSQL_CONFIG` | | use your own quicSQL config file instead |
 
-`warden sqlite-init` / `sqlite-run` (init container and sidecar):
+Storage and durability. With `AZURE_STORAGE_ACCOUNT` (or
+`AZURE_STORAGE_CONNECTION_STRING`) set, `warden serve` runs the whole replica:
+restore, serve, replicate, hand over. Without it, it only serves the file.
+The optional sidecar layout runs `warden sqlite-init` (init container) and
+`warden sqlite-run` (sidecar) with these variables, and `warden serve` without
+them:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
@@ -175,7 +185,7 @@ Client notes:
 
 ## Repository
 
-- `warden/`: the Go binary (`serve` gateway, `sqlite-init`, `sqlite-run`, lease, restore)
+- `warden/`: the Go binary (`serve`: gateway, quicSQL, lease, restore, replication)
 - `explorer/`: the database explorer web app (React), embedded into `warden`
 - `image/Dockerfile`: the single image (distroless, warden + quicSQL, about 70 MB)
 - `compose.yaml`: the local stack

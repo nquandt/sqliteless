@@ -11,7 +11,7 @@ Reference for the template and script. For a walkthrough start with
 | User-assigned identity `id-<name>` | Storage Blob Data Contributor on the account; AcrPull on the registry if `acrName` is set |
 | Log Analytics workspace | Container Apps environment logs |
 | Container Apps environment `cae-<name>` | Consumption plan |
-| Container App `ca-<name>` | init `restore` + main `sqlite` + sidecar `warden`, EmptyDir `/data`, external HTTPS ingress, min 0 / max 1 replica |
+| Container App `ca-<name>` | one container `sqlite` (`warden serve`: restore, gateway + quicSQL, Litestream, lease), EmptyDir `/data`, external HTTPS ingress, min 0 / max 1 replica |
 | Auth config (Easy Auth) | on with `auth=entra`, off with `auth=token`; explorer files excluded when `explorer=true` |
 
 ## Deploy
@@ -67,26 +67,28 @@ SQLITELESS_TOKEN=... az deployment group create -g rg-sqliteless \
 ```
 
 **First deploy:** role assignments can take a few minutes to take effect. If
-the first replica fails in `restore` with an authorization error, wait and
+the first replica fails to restore with an authorization error, wait and
 re-run the deploy (or restart the revision).
 
 ## Sizes and disk
 
-| `SIZE` | main | + sidecar | replica total |
-| --- | --- | --- | --- |
-| small | 0.5 vCPU / 1 GiB | 0.25 / 0.5 GiB | 0.75 vCPU / 1.5 GiB |
-| medium | 1.0 / 2 GiB | 0.25 / 0.5 GiB | 1.25 / 2.5 GiB |
-| large | 1.75 / 3.5 GiB | 0.25 / 0.5 GiB | 2.0 / 4 GiB |
+| `SIZE` | replica |
+| --- | --- |
+| xsmall (default) | 0.25 vCPU / 0.5 GiB |
+| small | 0.5 vCPU / 1 GiB |
+| medium | 1.0 / 2 GiB |
+| large | 2.0 / 4 GiB |
 
-The init container gets the main container's size; every combination is a
-valid Consumption-plan total.
+The replica is one container. xsmall is the smallest Consumption size and
+handles a small team's app comfortably; cold starts by size are in
+[07-harness-results.md](../../docs/research/07-harness-results.md#replica-sizes).
 
 The database is restored to the replica's EmptyDir, which counts against the
 replica's ephemeral storage. The restore needs about 1× the database size
 (plus WAL). Microsoft documents the EmptyDir volume but not the exact
 per-size limit: community measurements put it at roughly 1, 2, 4 and 8 GiB as
 vCPU grows, and a replica that goes over is evicted. Leave headroom: under
-about 1 GB on `small`, a few GB on `large`.
+about 1 GB on `xsmall` and `small`, a few GB on `large`.
 
 - https://learn.microsoft.com/azure/container-apps/storage-mounts
 - https://learn.microsoft.com/en-us/azure/container-apps/containers
@@ -132,13 +134,15 @@ GA or still in preview.
   replica.
 - **One writer.** `maxReplicas` is 1 and must stay 1. The blob lease would
   stop a second replica from writing anyway, but it would not serve.
-- **Rollouts.** Single-revision mode. The new replica's init container breaks
-  the lease; the old one fences writes, syncs, hands over, and stops. Writes
+- **Rollouts.** Single-revision mode. The new replica breaks the lease as it
+  starts; the old one fences writes, syncs, hands over, and stops. Writes
   in flight during the swap wait or fail with a retryable error; acknowledged
   writes are kept. `terminationGracePeriodSeconds` is 60 and the hand-over
   waits up to `WARDEN_DRAIN_WAIT` (45 s).
-- **Health.** Startup and liveness probes on quicSQL `/_health`; readiness on
-  the warden `/ready` (lease held, restore done, writes open).
+- **Health.** Readiness on `/ready` (port 7790: lease held, restore done,
+  writes open); liveness on the gateway's `/_health`, with a 60 s initial
+  delay and 100 s of failures allowed, because the gateway only listens once
+  the restore is done (about 25 s per GiB at xsmall).
 - **Crash.** If a replica dies without a hand-over, the next one waits for
   the lease to expire (15 s) and restores from the last sync (about 1 s old).
 

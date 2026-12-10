@@ -20,7 +20,7 @@
 #   ASSIGN_ME        AUTH=entra: also give you (the signed-in user) Database.Write
 #                    (default: true when EXPLORER=true)
 #   EXPLORER         true: serve the database explorer at /_explorer/
-#   SIZE             small | medium | large (default: small)
+#   SIZE             xsmall | small | medium | large (default: xsmall)
 #   MIN_REPLICAS     0 (scale to zero, default) or 1
 #
 # Needs: az (logged in), git, openssl. AUTH=entra without ENTRA_CLIENT_ID also
@@ -31,7 +31,7 @@ cd "$(dirname "$0")/../.."
 
 : "${RESOURCE_GROUP:?set RESOURCE_GROUP}"
 NAME=${NAME:-sqliteless}
-SIZE=${SIZE:-small}
+SIZE=${SIZE:-xsmall}
 MIN_REPLICAS=${MIN_REPLICAS:-0}
 AUTH=${AUTH:-token}
 EXPLORER=${EXPLORER:-false}

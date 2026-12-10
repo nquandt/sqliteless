@@ -1,5 +1,5 @@
 # The kanban example next to a local sqliteless (the stack from the repository
-# root: Azurite + restore + sqlite + warden).
+# root: Azurite + sqlite).
 #
 #   docker compose up -d --build
 #   open http://localhost:8080                 the board

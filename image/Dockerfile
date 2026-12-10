@@ -1,9 +1,11 @@
-# sqliteless: one image, three roles in a Container Apps replica.
+# sqliteless: one image, one container per Container Apps replica.
 #
-#   init container:  sqlite-init   lease + restore the database from Blob
-#   main container:  serve         gateway on :7775 (Entra tokens, explorer at
-#                                  /_explorer/) in front of quicSQL on loopback
-#   sidecar:         sqlite-run    lease, Litestream to Blob, write gate
+#   serve   with Blob storage configured: restore + lease, the gateway on :7775
+#           (Entra tokens, explorer at /_explorer/) in front of quicSQL on
+#           loopback, Litestream to Blob, write gate and handover on SIGTERM.
+#
+# The optional sidecar layout uses the same image: sqlite-init (init container),
+# serve without storage (main), sqlite-run (sidecar).
 #
 # Build from the repository root:  docker build -f image/Dockerfile -t sqliteless .
 # Behind a TLS-intercepting proxy, pass its CA:  --secret id=extra_ca,src=<ca.pem>

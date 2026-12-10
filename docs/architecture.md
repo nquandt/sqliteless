@@ -70,20 +70,16 @@ flowchart TB
     subgraph cae["Container Apps environment (Consumption)"]
       ingress["Ingress (TLS)<br/>+ Easy Auth if AUTH=entra"]
       subgraph caapp["Container App ca-&lt;name&gt; (0..1 replica)"]
-        init["init: restore<br/>warden sqlite-init"]
-        main["main: sqlite<br/>gateway :7775 (Entra roles, /_explorer/)<br/>→ quicSQL 127.0.0.1:7776"]
-        side["sidecar: warden<br/>warden sqlite-run"]
+        main["container sqlite: warden serve<br/>gateway :7775 (Entra roles, /_explorer/)<br/>→ quicSQL 127.0.0.1:7776<br/>restore, lease, Litestream"]
         disk[("EmptyDir /data<br/>app.db")]
       end
     end
   end
 
   ingress --> main
-  init --> disk
   main <--> disk
-  side <--> disk
-  init & side -->|"Blob Data Contributor"| cont
-  id -.-> init & side
+  main -->|"Blob Data Contributor"| cont
+  id -.-> main
   acr -->|"AcrPull via identity"| caapp
   caapp -.-> logs
 ```
@@ -95,30 +91,30 @@ sequenceDiagram
   autonumber
   participant C as Your app
   participant I as Ingress
-  participant R as restore (init)
-  participant Q as sqlite (quicSQL)
-  participant W as warden (sidecar)
+  participant W as warden (in the container)
+  participant Q as gateway + quicSQL
   participant B as Blob
 
   Note over I: 0 replicas, nothing running, nothing billed but storage
   C->>I: POST /app/v2/pipeline
   Note over I: request held, replica scheduled
-  I->>R: start replica
-  R->>B: take lease (break it if a handover is needed)
-  R->>B: download Litestream files (parallel)
-  R->>R: write app.db, seed Litestream position
-  R-->>Q: exit 0, main containers start
+  I->>W: start replica
+  W->>B: take lease (break it if a handover is needed)
+  W->>B: download Litestream files (parallel)
+  W->>W: write app.db, seed Litestream position
+  W->>Q: start the server
   W->>B: keep lease (renew every 2 s)
-  Q-->>I: ready
+  W-->>I: ready (/ready)
   I->>Q: forward request
   Q-->>C: result
   loop while there are writes
     W->>B: upload changes (about every 1 s)
   end
   Note over I: no requests for the cool-down period
-  I->>Q: SIGTERM (all containers)
+  I->>W: SIGTERM
   W->>W: close gate (block writes)
   W->>B: final upload, release lease
+  W->>Q: stop the server
   Note over I: back to 0 replicas, EmptyDir discarded
 ```
 
@@ -129,7 +125,7 @@ sequenceDiagram
   autonumber
   participant A as Old replica (warden)
   participant B as Blob (lease + files)
-  participant N as New replica (restore)
+  participant N as New replica (warden)
   participant C as Your app
 
   C->>A: writes keep arriving

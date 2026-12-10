@@ -13,5 +13,5 @@ param appToken = readEnvironmentVariable('SQLITELESS_TOKEN', '')
 // param entraClientId = '<app registration client id>'
 // Role assignments (Database.Read / Database.Write) are made in Entra ID; deploy.sh does it.
 param databaseName = 'app'
-param size = 'small'
+param size = 'xsmall'
 param minReplicas = 0

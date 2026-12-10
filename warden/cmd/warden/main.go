@@ -1,8 +1,11 @@
 // Command warden keeps one database durable in Azure Blob Storage and makes
 // sure only one replica writes it.
 //
-//	warden serve                    (main container: quicSQL for the database)
-//	warden sqlite-init | sqlite-run (init container | sidecar)
+//	warden serve                    with Blob storage set: the whole replica in
+//	                                one container (restore, serve, replicate,
+//	                                hand over); without it: the server only
+//	warden sqlite-init | sqlite-run (init container | sidecar, for the
+//	                                optional sidecar layout)
 //	warden pg-init     | pg-run | pg-wrap <postgres command...>
 //
 // Configuration comes from environment variables (see envConfig).
@@ -70,42 +73,8 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
-	var err error
-	switch os.Args[1] {
-	case "serve":
-		o := serve.Options{
-			DBName:         env("SQLITELESS_DB", "app"),
-			DBPath:         env("WARDEN_DB", "/data/app.db"),
-			Listen:         env("SQLITELESS_LISTEN", "0.0.0.0:7775"),
-			InternalListen: os.Getenv("SQLITELESS_INTERNAL_LISTEN"),
-			Token:          os.Getenv("SQLITELESS_TOKEN"),
-			ReadToken:      os.Getenv("SQLITELESS_READ_TOKEN"),
-			Open:           os.Getenv("SQLITELESS_OPEN") == "true",
-			ConfigFile:     os.Getenv("SQLITELESS_QUICSQL_CONFIG"),
-		}
-		if id := os.Getenv("SQLITELESS_ENTRA_CLIENT_ID"); id != "" {
-			if o.Token != "" || o.ReadToken != "" {
-				fmt.Fprintln(os.Stderr, "warden: SQLITELESS_ENTRA_CLIENT_ID replaces SQLITELESS_TOKEN/SQLITELESS_READ_TOKEN; set one or the other")
-				os.Exit(2)
-			}
-			o.Open = false
-			o.Entra = &serve.Entra{
-				ClientID: id,
-				TenantID: os.Getenv("SQLITELESS_ENTRA_TENANT_ID"),
-				Issuer:   os.Getenv("SQLITELESS_ENTRA_ISSUER"),
-				KeysURL:  os.Getenv("SQLITELESS_ENTRA_KEYS_URL"),
-			}
-		}
-		if os.Getenv("SQLITELESS_EXPLORER") == "true" {
-			if o.Explorer = explorer.Files(); o.Explorer == nil {
-				log.Warn("SQLITELESS_EXPLORER=true but this binary was built without the explorer")
-			}
-		}
-		err = serve.Run(ctx, o, log)
-	case "sqlite-gate":
-		err = sqlitetrack.HoldGate(os.Args[2])
-	case "sqlite-init", "sqlite-run":
-		c := sqlitetrack.Config{
+	sqliteConfig := func() sqlitetrack.Config {
+		return sqlitetrack.Config{
 			DBPath:       env("WARDEN_DB", "/data/app.db"),
 			Account:      account,
 			AccountKey:   key,
@@ -122,6 +91,23 @@ func main() {
 			L0Retention:  dur("WARDEN_L0_RETENTION", time.Minute),
 			Log:          log,
 		}
+	}
+
+	var err error
+	switch os.Args[1] {
+	case "serve":
+		o := serveOptions(log)
+		if account == "" && conn == "" {
+			// Server only: the sidecar layout (or a local file with no Blob).
+			err = serve.Run(ctx, o, log)
+		} else {
+			// Single container: restore, serve, replicate, hand over.
+			err = runAll(ctx, o, sqliteConfig(), log)
+		}
+	case "sqlite-gate":
+		err = sqlitetrack.HoldGate(os.Args[2])
+	case "sqlite-init", "sqlite-run":
+		c := sqliteConfig()
 		if os.Args[1] == "sqlite-init" {
 			err = sqlitetrack.Init(ctx, c)
 		} else {
@@ -159,6 +145,96 @@ func main() {
 		log.Error("exit", "err", err)
 		os.Exit(1)
 	}
+}
+
+// serveOptions reads the server's settings from the environment.
+func serveOptions(log *slog.Logger) serve.Options {
+	o := serve.Options{
+		DBName:         env("SQLITELESS_DB", "app"),
+		DBPath:         env("WARDEN_DB", "/data/app.db"),
+		Listen:         env("SQLITELESS_LISTEN", "0.0.0.0:7775"),
+		InternalListen: os.Getenv("SQLITELESS_INTERNAL_LISTEN"),
+		Token:          os.Getenv("SQLITELESS_TOKEN"),
+		ReadToken:      os.Getenv("SQLITELESS_READ_TOKEN"),
+		Open:           os.Getenv("SQLITELESS_OPEN") == "true",
+		ConfigFile:     os.Getenv("SQLITELESS_QUICSQL_CONFIG"),
+	}
+	if id := os.Getenv("SQLITELESS_ENTRA_CLIENT_ID"); id != "" {
+		if o.Token != "" || o.ReadToken != "" {
+			fmt.Fprintln(os.Stderr, "warden: SQLITELESS_ENTRA_CLIENT_ID replaces SQLITELESS_TOKEN/SQLITELESS_READ_TOKEN; set one or the other")
+			os.Exit(2)
+		}
+		o.Open = false
+		o.Entra = &serve.Entra{
+			ClientID: id,
+			TenantID: os.Getenv("SQLITELESS_ENTRA_TENANT_ID"),
+			Issuer:   os.Getenv("SQLITELESS_ENTRA_ISSUER"),
+			KeysURL:  os.Getenv("SQLITELESS_ENTRA_KEYS_URL"),
+		}
+	}
+	if os.Getenv("SQLITELESS_EXPLORER") == "true" {
+		if o.Explorer = explorer.Files(); o.Explorer == nil {
+			log.Warn("SQLITELESS_EXPLORER=true but this binary was built without the explorer")
+		}
+	}
+	return o
+}
+
+// runAll is the single-container mode: one process does what the init
+// container, the main container and the sidecar do in the sidecar layout.
+//
+//  1. restore the database from Blob and take the lease (sqlite-init);
+//  2. start the gateway and quicSQL;
+//  3. keep the lease and replicate (sqlite-run) until SIGTERM or a lease
+//     break, then close the write gate, sync, record the handover, stop the
+//     server, and let the gate go.
+//
+// The server runs on its own context, so it keeps answering reads while the
+// tracker hands over; the tracker stops it (StopApp) before releasing the gate.
+// If the server dies on its own, the tracker hands over and the process exits
+// with an error, so the platform restarts the replica.
+func runAll(ctx context.Context, o serve.Options, c sqlitetrack.Config, log *slog.Logger) error {
+	c.DBPath = o.DBPath
+	if err := sqlitetrack.Init(ctx, c); err != nil {
+		return fmt.Errorf("restore: %w", err)
+	}
+	if ctx.Err() != nil {
+		return nil
+	}
+
+	sctx, stopServe := context.WithCancel(context.Background())
+	defer stopServe()
+	serveDone := make(chan struct{})
+	var serveErr error
+	go func() {
+		serveErr = serve.Run(sctx, o, log)
+		close(serveDone)
+	}()
+
+	rctx, stopRun := context.WithCancel(ctx)
+	defer stopRun()
+	go func() {
+		select {
+		case <-serveDone:
+			if sctx.Err() == nil {
+				log.Error("server exited; handing over", "err", serveErr)
+				stopRun()
+			}
+		case <-rctx.Done():
+		}
+	}()
+
+	c.StopApp = func() {
+		stopServe()
+		<-serveDone
+	}
+	err := sqlitetrack.Run(rctx, c)
+	stopServe()
+	<-serveDone
+	if err == nil && ctx.Err() == nil {
+		err = fmt.Errorf("server exited: %v", serveErr)
+	}
+	return err
 }
 
 func hostname() string {

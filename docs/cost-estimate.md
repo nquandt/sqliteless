@@ -17,7 +17,7 @@ A simple Jira/Linear-style board (the [kanban example](../examples/kanban)):
 | Working days | 22 a month |
 | Data | a few hundred cards, comments, history: under 10 MB, ~50 MB in Blob with change history |
 | Traffic | each person loads the board ~30 times a day and makes ~40 changes: ~17,600 requests and ~3,500 writes a month |
-| sqliteless | `minReplicas` 0, smallest template size `small` (0.75 vCPU, 1.5 GiB: server 0.5 + sidecar 0.25) |
+| sqliteless | `minReplicas` 0, the template's default size `xsmall` (one container, 0.25 vCPU, 0.5 GiB) |
 
 **The number that decides the bill is how long the database replica runs.**
 Container Apps scales a replica in after a few minutes without requests
@@ -53,26 +53,29 @@ example does).
 
 | Line | Calculation | Per month |
 | --- | --- | --- |
-| Compute, vCPU | 198 h × 3600 × 0.75 = 534,600 vCPU-s, minus 180,000 free = 354,600 × $0.000024 | $8.51 |
-| Compute, memory | 198 h × 3600 × 1.5 = 1,069,200 GiB-s, minus 360,000 free = 709,200 × $0.000003 | $2.13 |
+| Compute, vCPU | 198 h × 3600 × 0.25 = 178,200 vCPU-s, under the 180,000 free | $0.00 |
+| Compute, memory | 198 h × 3600 × 0.5 = 356,400 GiB-s, under the 360,000 free | $0.00 |
 | Requests | ~17,600, under the 2 M free | $0.00 |
 | Blob storage | ~0.05 GB × $0.0184 | $0.00 |
 | Blob transactions: lease renewals | every 2 s while running: 356,400 (as "other": $0.14; if billed as writes: $1.78) | $0.14 |
 | Blob transactions: Litestream | ~9,600 uploads + ~26,000 lists | $0.18 |
 | Log Analytics | well under 5 GB | $0.00 |
-| **Database total** | | **≈ $11** |
+| **Database total** | | **≈ $0.30** |
 | Container Registry (optional) | Basic; $0 if you pull a public image, shared with your app's images otherwise | + $5.00 |
 
 Two things move this a lot:
 
 - **The free grant is per subscription**, shared with every Container App in
-  it, including the board itself. Without the grant, scenario A's compute is
-  $16.04 instead of $10.64. Counting the board app (0.25 vCPU, 0.5 GiB, same
-  hours) together with the database, the pair is about $16 with the grant.
-- **Replica size.** A smaller replica (0.25 vCPU server + 0.25 vCPU sidecar =
-  0.5 vCPU, 1 GiB) would cost $5.29 in scenario A. It's not in the template
-  yet (see [notes/growing-storage.md](notes/growing-storage.md)); plenty for
-  a board like this, but restore speed at that size is untested.
+  it, including the board itself. Scenario A at `xsmall` uses 99% of it, so
+  it's free only if nothing else in the subscription runs. Without the grant
+  the compute is $5.35 (about $5.70 with Blob). Counting the board app
+  (0.25 vCPU, 0.5 GiB, same hours) together with the database, the pair is
+  about $5.60 with the grant.
+- **Replica size.** `xsmall` is plenty for a board like this: on the harness
+  at 0.25 vCPU it restored 10 MB in 1.3 s and 100 MB in 3.3 s, and rollouts
+  lost no writes (see
+  [07-harness-results.md](research/07-harness-results.md#replica-sizes)).
+  `small` (0.5 vCPU, 1 GiB) doubles the compute: about $6 in scenario A.
 
 ## Comparison
 
@@ -80,9 +83,9 @@ Per month, database only (the app's own hosting is the same in every case).
 
 | Option | A. Typical (198 h) | B. Light (110 h) | C. Always awake | Notes |
 | --- | --- | --- | --- | --- |
-| **sqliteless `small`** | **$11** | $4 | $53 | + $5 if a registry is only for this |
-| sqliteless, 0.5 vCPU replica (not in template) | $6 | $1 | $34 | |
-| sqliteless `small`, free grant used up elsewhere | $16 | $9 | $58 | |
+| **sqliteless `xsmall`** | **$0.30** | $0.20 | $15 | + $5 if a registry is only for this |
+| sqliteless `xsmall`, free grant used up elsewhere | $5.70 | $3.20 | $20 | |
+| sqliteless `small` (0.5 vCPU, 1 GiB) | $6 | $1 | $34 | |
 | **Azure SQL Database Basic** | **$4.90** | $4.90 | $4.90 | flat; 5 DTU and 2 GB caps; always on, no cold start |
 | Azure SQL serverless (GP, 0.5 vCore, auto-pause) | $54–58 | $31–35 | $188 (never pauses) | 0.5 vCore × running time incl. the auto-pause delay, + ~$0.60 storage (5 GB) |
 | Azure SQL free offer (serverless) | $0, then paused from about day 6, or ~$39–43 overage | paused from about day 11, or ~$16–20 overage | ~$173 overage | 100,000 vCore-s covers ~55 h at 0.5 vCore |
@@ -91,11 +94,11 @@ Per month, database only (the app's own hosting is the same in every case).
 
 ## What this says
 
-- **For one team using one database all working day, sqliteless is not the
-  cheapest.** Azure SQL Basic at about $4.90 flat is hard to beat for a
-  database that's busy every working hour and fits in 2 GB. sqliteless is in
-  the same range (about $5–11), and well under serverless SQL and an
-  always-on Postgres.
+- **For one team using one database all working day, sqliteless and Azure
+  SQL Basic are close.** At `xsmall` the board fits inside the free grant (about
+  $0.30) if nothing else uses it, and costs about $5.70 if something does;
+  SQL Basic is about $4.90 flat, always on, with 5 DTU and a 2 GB cap. Both
+  are well under serverless SQL and an always-on Postgres.
 - **sqliteless wins when databases are idle most of the time**, which a
   busy kanban board isn't:
   - a database used a few hours a month costs cents (storage and a few blob

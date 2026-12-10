@@ -1,12 +1,13 @@
-# sqliteless locally: the same image and the same three roles as the cloud
+# sqliteless locally: the same image and the same single container as the cloud
 # replica, with Azurite standing in for Azure Blob Storage.
 #
 #   docker compose up -d --build        # http://localhost:7775/app/, explorer at /_explorer/
-#   docker compose down                 # graceful: the sidecar syncs and hands over
+#   docker compose down                 # graceful: final sync and handover
 #   docker compose down -v              # also forget the local copy and Azurite
 #
-# The database survives `down`/`up`: on every start the init container restores
-# it from (local) Blob, exactly as a new replica does in Azure.
+# The database survives `down`/`up`: on every start the container restores
+# it from (local) Blob before serving, exactly as a new replica does in Azure.
+# (Kanban example and others `include` this file and use the `sqlite` service.)
 #
 # No auth by default (SQLITELESS_OPEN=true). Setting SQLITELESS_TOKEN turns auth on:
 #   SQLITELESS_TOKEN=$(openssl rand -hex 24) docker compose up -d
@@ -29,38 +30,22 @@ services:
     command: azurite-blob --blobHost 0.0.0.0 --location /data --skipApiVersionCheck --loose
     volumes: [azurite:/data]
 
-  # init container: take the lease, restore /data/app.db from Blob.
-  restore:
-    <<: *image
-    command: [sqlite-init]
-    environment: *storage
-    volumes: [data:/data]
-    depends_on: [azurite]
-    restart: on-failure
-
-  # main container: quicSQL serving /data/app.db (Hrana + JSON over HTTP).
+  # One container: restore /data/app.db from Blob and take the lease, serve it
+  # (gateway + quicSQL), replicate with Litestream, and on stop fence, sync and
+  # hand over.
   sqlite:
     <<: *image
     command: [serve]
     environment:
+      <<: *storage
       SQLITELESS_DB: app
       SQLITELESS_TOKEN: ${SQLITELESS_TOKEN:-}
       SQLITELESS_OPEN: ${SQLITELESS_OPEN:-true}
       SQLITELESS_EXPLORER: ${SQLITELESS_EXPLORER:-true}   # http://localhost:7775/_explorer/
     ports: ["7775:7775"]
     volumes: [data:/data]
-    depends_on:
-      restore: { condition: service_completed_successfully }
-    stop_grace_period: 60s
-
-  # sidecar: keep the lease, replicate to Blob, fence and hand over on stop.
-  warden:
-    <<: *image
-    command: [sqlite-run]
-    environment: *storage
-    volumes: [data:/data]
-    depends_on:
-      restore: { condition: service_completed_successfully }
+    depends_on: [azurite]
+    restart: on-failure
     stop_grace_period: 60s
 
 volumes:

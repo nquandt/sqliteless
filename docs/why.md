@@ -48,7 +48,7 @@ decided, and has no self-hosted server we could rely on.
 | Scale to zero on HTTP, wake on request | yes, built in |
 | Free monthly grant | 180,000 vCPU-s, 360,000 GiB-s, 2M requests |
 | Any container (our Go binary + quicSQL) | yes |
-| Init containers and sidecars | yes, so restore and replication are separate roles |
+| A grace period on stop | yes, up to 600 s; we use 60 s for the hand-over |
 | Local disk for the database | ephemeral EmptyDir, scales with vCPU |
 | Built-in TLS, ingress, auth (Easy Auth) | yes |
 
@@ -67,7 +67,7 @@ So every database has a lease blob. Only the lease holder writes and
 replicates. `maxReplicas` is 1, but the lease, not the setting, is what makes
 two writers impossible:
 
-- **Rollout:** the new replica's init container breaks the lease. The old one
+- **Rollout:** the new replica breaks the lease as it starts. The old one
   sees that, stops taking writes, uploads what it has, records where it
   stopped (`lease.handoff.json`), and releases. The new one restores to
   exactly that point. Measured: 0 acknowledged writes lost.
@@ -76,28 +76,35 @@ two writers impossible:
 - **A replica that lost the lease** (network blip, zombie) stops writing on
   its next renewal check (every 2 s).
 
-## Why a sidecar, and why the "gate"
+## Why one container, and why the "gate"
 
-Container Apps sends SIGTERM to every container of a replica at the same
-time. If the database server just exits, writes acknowledged in its last
-moments may never reach Blob. The sidecar (`warden sqlite-run`) owns the
-shutdown instead:
+If the database server just exits on SIGTERM, writes acknowledged in its last
+moments may never reach Blob. So `warden serve` owns the shutdown:
 
-- It holds a SQLite write transaction (the "gate") to block writes while it
-  fences, syncs and hands over. Because SQLite itself enforces it, this works
-  without changing the server.
-- The gate is released only when no other process still has the database
-  open, so the server can't commit after the hand-over point.
+- It holds a SQLite write transaction (the "gate", a small child process) to
+  block writes while it fences, syncs and hands over. Because SQLite itself
+  enforces it, this works without changing the server, and the server keeps
+  answering reads meanwhile.
+- It records the hand-over only if Blob has every committed transaction; if
+  the final upload can't finish in time it keeps the lease until it expires
+  and logs an error, rather than tell the next replica a wrong position.
+- Then it stops quicSQL, and the gate is released only when no other process
+  still has the database open, so nothing can commit after the hand-over point.
 - `terminationGracePeriodSeconds: 60` and `WARDEN_DRAIN_WAIT: 45s` give it
   time.
 
-Keeping durability in a separate process means the server (quicSQL) is
-replaceable, and the same `warden` can sit beside any SQLite server.
+The first version ran these steps as an init container (restore), the server,
+and a sidecar (replication and hand-over). One container does the same work
+with less overhead: the sidecar needed its own 0.25 vCPU, which doubled the
+smallest replica's cost, and the processes share CPU better than fixed
+slices (a big compaction on the sidecar's quarter vCPU once delayed the final
+upload past its timeout). The sidecar layout is still there (`sqlite-init`,
+`sqlite-run`) for running `warden` beside a different SQLite server.
 
 ## Why restore is custom
 
 Litestream's own restore wrote the database twice (2x disk) and took 37 s at
-1 GB on our harness. `warden sqlite-init` reads the same Litestream files but
+1 GB on our harness. warden's restore reads the same Litestream files but
 decodes them in parallel and writes each page once, then seeds Litestream's
 local state so it continues from that point instead of taking a fresh
 snapshot. Result: 3.5-4.7 s at 1 GB with 1x disk
@@ -173,7 +180,7 @@ Envoy) inside the container. The gateway, `warden serve`, is that one port,
 | `/_health` | quicSQL (probes) |
 
 Everything else in the replica stays private: quicSQL listens on loopback,
-and the sidecar's `:7790` (`/health`, `/ready`) is only used by the platform's
+and warden's `:7790` (`/health`, `/ready`) is only used by the platform's
 probes, which reach containers directly and not through ingress. Container
 Apps can map extra TCP ports (`additionalPortMappings`), but nothing here
 needs one.
@@ -191,8 +198,9 @@ instead.
 Idle (scaled to zero): Blob storage for the database and its change history,
 a few blob operations, Log Analytics for whatever was logged, and the
 registry (ACR Basic is a fixed monthly fee; a public registry avoids it).
-Active: replica time, mostly inside the free grant for light use (a `small`
-replica gets about 66 hours a month free). While active, the sidecar renews
+Active: replica time, mostly inside the free grant for light use (an
+`xsmall` replica, 0.25 vCPU / 0.5 GiB, gets about 200 hours a month free).
+While active, warden renews
 the lease every 2 s and uploads changes about once a second when there are
 writes, which are small transaction costs.
 
