@@ -134,3 +134,19 @@ lease, no lost writes on rollouts or clean stops, and about one-second cold
 starts for small databases. The SQLite track has the tighter crash window
 and the lighter local story (`file:` locally, Hrana in the cloud). The SQLite
 track's 1 GB cold start is now 3.5 s, on par with Postgres, with 1× disk.
+
+## Product image re-run
+
+The same SQLite scenarios against the product image (`image/Dockerfile`,
+`warden serve` generating the quicSQL config):
+
+| Scenario | Result |
+| --- | --- |
+| rollout | 747 acked, 0 lost; B ready 1.8 s after start |
+| crash | 3 lost (a 46 ms window), recovery 14.8 s (lease expiry) |
+| chain | 6000/6000 rows after A → B → C |
+| cold start 10 / 100 / 1000 MB | ready 1.2 / 1.6 / 4.7 s; disk 11 / 103 / 1027 MB |
+
+Cold start is 0.4–1.2 s slower than the harness-image run above. The restore
+itself (`init_ms` 0.5 / 1.0 / 4.2 s) dominates at 1 GB; run-to-run noise on
+this sandbox is of the same order, so this was not chased further.

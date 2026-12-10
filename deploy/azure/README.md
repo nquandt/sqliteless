@@ -64,7 +64,7 @@ about 1 GB on `small`, a few GB on `large`.
 
 - **Scale to zero.** With `minReplicas = 0` the app stops after the
   Container Apps cool-down when no HTTP requests arrive. The next request
-  starts a replica: about 1 s of restore at 100 MB, 3.5 s at 1 GB, plus the
+  starts a replica: about 1.6 s to ready at 100 MB, 4.7 s at 1 GB (measured locally), plus the
   platform's own container start (image pull and scheduling, typically a few
   seconds). `MIN_REPLICAS=1` removes the cold start and costs an always-on
   replica.
