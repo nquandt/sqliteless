@@ -41,49 +41,118 @@ To build that image, edit `image/Dockerfile`: replace the two `go build` lines
 with `./build.sh build -ldflags="-s -w" -o /out/warden ./cmd/warden`, and copy
 only `/out/warden`.
 
-### Evidence so far (1 GB cold start on the harness)
+### Result: no failure is specific to the single binary
 
-| | runs | seed failed | run hung | replica files failing `ltx` verify |
+The A/B was rerun on a 4-CPU, 15 GB machine with 50+ GB of free disk
+throughout (peak 21 GB used). Both images were built with the `:debug` base
+(content size 18.3 MB two-binary, 13.6 MB single). `harness/tools/ab.sh`
+alternates them on the 1 GB cold start, with fresh Azurite and volumes per
+run, and checks every replica file with `ltxcheck` afterwards.
+
+| 1 GB cold start | runs | restored all rows | failed | cause |
 |---|---|---|---|---|
-| two binaries (published) | 31 | 0 | 1 | 0 |
-| one binary, disk nearly full | 11 | 1 | 0 | 2 |
-| one binary, clean disk | 37 | 2 | 0 | 0 |
+| two binaries, Azurite as shipped | 65 | 63 | 2 | Azurite corrupted an L0 file (see below); one of the two inferred, its logs lost to the old harness |
+| one binary, Azurite as shipped | 65 | 60 | 5 | the same |
+| two binaries, Azurite fixed | 20 | 20 | 0 | |
+| one binary, Azurite fixed | 20 | 20 | 0 | |
 
-Every replica file was verified after each run: `ltx.NewDecoder(r).Verify()`
-over each file `ReplicaClient.LTXFiles` lists, at every level.
+2 of 65 against 5 of 65 is not a real difference (Fisher's exact test,
+p = 0.44), and the trigger fires as often on both: with Azurite's access log
+kept for every run, uploads were aborted in 9 of 10 and 10 of 10 runs
+(137 and 121 aborted requests), and in all 40 runs with the fix (259 and 251).
+Every failure with logs was replica B's restore stopping on a corrupt L0 file
+in Blob, and each of the three captured was intact on replica A's disk.
+With the emulator fixed, 40 of 40 runs restored everything and every replica
+file verified.
 
-**Seed failures are explained, and both builds have the cause.** Litestream
-runs a blocking TRUNCATE checkpoint when the WAL passes `DefaultTruncatePageN`
-(121,359 pages, about 500 MB): `INFO forcing truncate checkpoint ...
-wal_size=620060032`. Writes wait behind it for 3-5 s. Each seed request was
-timed with no client timeout, 4 runs per build. Every request slower than
-3 s started within 1-3 s of a forced checkpoint. The two-binary build had
-requests of 3.6 s and 5.06 s. The single binary had none over 1.5 s in those
-runs, because whether the WAL passes 500 MB during a seed is a matter of
-timing. The harness gave each seed request 5 s (`Q_TIMEOUT`), so either
-build could fail. Seeding now has its own timeout (`SEED_TIMEOUT`, default
-60 s).
+| rollout, crash, chain (Azurite fixed) | runs | result |
+|---|---|---|
+| two binaries | 3 each | rollout: 0 acknowledged writes lost; crash: 6-7 lost (110-137 ms window); chain: 6000/6000 rows and B's row |
+| one binary | 3 each | rollout: 0 lost; crash: 6-7 lost (110-138 ms window); chain: 6000/6000 rows and B's row |
 
-**Corrupt replica files appeared only while the sandbox disk was full.** Both
-were seen under Azurite, the local emulator: one L1 compaction and one L0.
-There were none in 37 runs on a clean disk.
+Rollout takeover 1.1-1.3 s and crash recovery about 14 s (the 15 s lease) on
+both. Crash loses the writes acknowledged after the last upload, by design.
+`go vet ./...`, `go test ./...` and `./build.sh test ./...` pass.
 
-**The test machine is not reliable.** During these runs the sandbox restarted
-once, and the Docker daemon died more than once. A two-binary run hung until
-the 300 s outer timeout killed it, with no output. Run the comparison on a
-machine with headroom before reading anything into one or two failures.
+### Corrupt replica files: an Azurite bug
+
+Earlier notes put the corrupt files down to a full disk. They are not: they
+come from Azurite, the local emulator, and happen on both images with plenty
+of disk.
+
+What the failing runs show. Replica B's restore stops with `decode page N:
+invalid page header flags`, and `ltxcheck` fails one L0 file. For three such
+files, the blob (saved with `ltxcheck`, `DUMP=dir`) was compared with replica
+A's local copy of the same L0 file, which Litestream writes to a temp file,
+fsyncs and renames, and which verifies. They have the same size and differ in
+exactly the first 48 KiB (49,152 bytes) of one or two 1 MiB upload blocks.
+Those 48 KiB are bytes of another L0 file, uploaded later, whose upload was
+aborted: in Azurite's access log the aborted block PUTs have no status. In one
+run, L0 `0x0d` (committed at 16:21:11) carried bytes 912-960 KiB of blocks 19
+and 20 of L0 `0x13`, whose first upload was aborted at 16:21:16.
+
+Why uploads are aborted. On SIGTERM warden closes the write gate and calls
+Litestream's `Store.Close`, which cancels in-flight uploads (L0 files and
+compactions), then syncs once more and uploads them again. Real Azure Blob
+drops the uncommitted blocks of an aborted upload; nothing else changes.
+
+The Azurite bug (3.38.0, `FSExtentStore.appendExtent`). Azurite appends the
+blocks of all blobs into shared extent files. When a request is aborted, its
+catch closes the extent's fd and then truncates the file with
+`fs.truncate(path)`, which Node implements as `open(path, "r+")`, `ftruncate`,
+`close`. The aborted request's write stream can still have 16 KiB writes queued
+on the old fd number. The reopen gets that same number, so the queued writes
+land at offset 0 of the extent, overwriting the first block stored there.
+That block belongs to another, committed blob.
+
+Proof without sqliteless. `warden/cmd/azabort` stores 8 blobs, then aborts 200
+block uploads to another blob while other uploads keep Azurite's I/O busy.
+Against Azurite 3.38.0 from npm (the same `FSExtentStore.js` as the image), 7
+of 10 runs had corrupt blobs (11 of 80 in all), each damaged from byte 0, by
+9-60 KiB where measured. With the abort path patched to let the stream finish on its fd before
+closing it, 0 of 88 blobs in 11 runs were damaged.
+
+The harness now applies that patch when it starts Azurite
+(`harness/tools/azurite-fix.js`; `AZURITE_FIX=0` turns it off). It refuses to
+start if the file has changed, so a new Azurite release means checking whether
+the bug is still there.
+
+### Harness hangs: explained
+
+The "run hung" seen once on each machine was replica B dying in its restore
+(the corrupt file above) while the harness waited on it. `sqlite_up` waited up
+to 600 s for "init done" with no check that the container was still running,
+and `ab.sh` kills a run after 300 s. The kill took the logs with it, and the
+replica check then ran against the previous run's prefix. Fixed:
+
+- `sqlite_up` stops waiting when the container exits, and saves its logs.
+- `docker_logs_has` used `grep -q` under `set -o pipefail`. `grep -q` exits at
+  the first match, `docker logs` then dies of SIGPIPE, and the check reports
+  failure for a line that is there. It now reads all of its input.
+- `ab.sh` keeps the logs of a run that times out, writes each run's full
+  `ltxcheck` output, and with `CAPTURE=1` saves each corrupt file both from
+  Blob and from replica A's volume. `KEEP_AZ=1` keeps Azurite's access log.
+
+### Earlier notes, still true
+
+The runs on the previous, unreliable machine (31 two-binary, 48 single-binary;
+see this file's history) are superseded by the tables above.
+
+**Seed failures** were Litestream's blocking TRUNCATE checkpoint, which runs
+when the WAL passes `DefaultTruncatePageN` (121,359 pages, about 500 MB) and
+holds writes for 3-5 s. Both builds hit it. Seeding has its own timeout
+(`SEED_TIMEOUT`, default 60 s), and no seed failed in these 170 runs.
 
 **For the product:** a single bulk write that grows the WAL past about 500 MB
 stalls writes for a few seconds while Litestream truncates it. Ordinary app
 traffic never gets near that. It may be worth a line in docs/setup.md, or a
 smaller `TruncatePageN`, which gives shorter and more frequent stalls.
 
-Before publishing the single binary, on a reliable machine:
-1. Alternate the two images over 20+ verified 1 GB cold starts each.
-2. Run rollout, crash and chain on the single binary.
-3. Require zero failures that the two-binary image does not also show.
+### Recommendation
 
-Then switch the Dockerfile.
+Publish the single binary: switch `image/Dockerfile` as described above. Every
+failure seen came from the emulator, both images hit it at similar rates, and
+with the emulator fixed both are clean. Not done yet, pending approval.
 
 **Not tried, on purpose:** UPX or other executable packers. They shrink the
 file but decompress it at every start, which costs more start time than the

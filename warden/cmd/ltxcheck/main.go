@@ -9,14 +9,18 @@
 //	docker run --rm --network sqlh $(common_env x) -e BUCKET=sqliteless \
 //	  -v $PWD/bin/ltxcheck:/ltxcheck:ro --entrypoint /ltxcheck sqliteless-sqlite db/<RUN>/app/ltx
 //
-// Any line not ending in verify=<nil> is a corrupt file.
+// Any line not ending in verify=<nil> is a corrupt file. With -e DUMP=<dir>
+// (a mounted directory) each corrupt file is saved there, whole, for comparison
+// with the replica's local copy.
 package main
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 
 	"github.com/benbjohnson/litestream/abs"
 	"github.com/superfly/ltx"
@@ -30,6 +34,7 @@ func main() {
 	rc.Endpoint = os.Getenv("AZURE_BLOB_ENDPOINT")
 	rc.Bucket = os.Getenv("BUCKET")
 	rc.Path = os.Args[1]
+	dump := os.Getenv("DUMP") // if set, save every file that fails Verify there
 	if err := rc.Init(ctx); err != nil {
 		panic(err)
 	}
@@ -46,7 +51,19 @@ func main() {
 			if err != nil {
 				panic(err)
 			}
-			verr := ltx.NewDecoder(io.Reader(r)).Verify()
+			var src io.Reader = r
+			var saved bytes.Buffer
+			if dump != "" {
+				src = io.TeeReader(r, &saved)
+			}
+			verr := ltx.NewDecoder(src).Verify()
+			if verr != nil && dump != "" {
+				_, _ = io.Copy(&saved, r) // the rest of the file, past the error
+				name := filepath.Join(dump, fmt.Sprintf("L%d-%s-%s.ltx", level, fi.MinTXID, fi.MaxTXID))
+				if err := os.WriteFile(name, saved.Bytes(), 0o644); err != nil {
+					panic(err)
+				}
+			}
 			r.Close()
 			fmt.Printf("L%d %s-%s size=%d verify=%v\n", level, fi.MinTXID, fi.MaxTXID, fi.Size, verr)
 		}
