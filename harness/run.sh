@@ -22,8 +22,12 @@ if [ "$TRACK" = sqlite ]; then
   url() { echo "http://127.0.0.1:$1/app/"; }
   schema() { q "$1" "CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, at TEXT)" >/dev/null &&
              q "$1" "CREATE TABLE IF NOT EXISTS pad(id INTEGER PRIMARY KEY, b BLOB)" >/dev/null; }
+  # Seeding gets its own timeout (SEED_TIMEOUT, default 60 s). A 24 MB chunk can
+  # wait several seconds behind Litestream's forced TRUNCATE checkpoint, which it
+  # runs when the WAL passes ~500 MB (see docs/notes/image-size.md); Q_TIMEOUT
+  # (5 s) is for the writer probes that measure loss, not for bulk loading.
   seed_chunk() { # PORT FROM TO   (4000 random bytes a row: does not compress)
-    q "$1" "WITH RECURSIVE c(x) AS (SELECT $2 UNION ALL SELECT x+1 FROM c WHERE x < $3) INSERT INTO pad SELECT x, randomblob(4000) FROM c" >/dev/null; rc=$?; [ $rc = 0 ] || echo "curl rc=$rc after ${SECONDS}s" >&2; return $rc; }
+    Q_TIMEOUT=${SEED_TIMEOUT:-60} q "$1" "WITH RECURSIVE c(x) AS (SELECT $2 UNION ALL SELECT x+1 FROM c WHERE x < $3) INSERT INTO pad SELECT x, randomblob(4000) FROM c" >/dev/null; rc=$?; [ $rc = 0 ] || echo "curl rc=$rc after ${SECONDS}s" >&2; return $rc; }
   count() { q "$1" "SELECT count(*) FROM $2" | sed -E 's/.*"rows":\[\[([0-9]+)\]\].*/\1/'; }
   settle() { sleep 3; }
 else

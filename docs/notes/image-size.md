@@ -43,24 +43,47 @@ only `/out/warden`.
 
 ### Evidence so far (1 GB cold start on the harness)
 
-| | runs | seed failed | replica files failing `ltx` verify |
-|---|---|---|---|
-| two binaries (published) | 25 | 0 | 0 |
-| one binary, disk nearly full | 11 | 1 | 2 |
-| one binary, clean disk | 31 | 2 | 0 |
+| | runs | seed failed | run hung | replica files failing `ltx` verify |
+|---|---|---|---|---|
+| two binaries (published) | 31 | 0 | 1 | 0 |
+| one binary, disk nearly full | 11 | 1 | 0 | 2 |
+| one binary, clean disk | 37 | 2 | 0 | 0 |
 
 Every replica file was verified after each run: `ltx.NewDecoder(r).Verify()`
-over each file `ReplicaClient.LTXFiles` lists, at every level. The two corrupt
-files (one L1 compaction, one L0) both appeared while the sandbox disk was full,
-and none appeared in 31 runs after it was cleared. The seed failures are most
-likely the harness's 5 s per-request timeout expiring on a 24 MB insert, but
-neither left logs to confirm it. Neither
-reproduced in 21 further runs, and the logging added to catch them (the curl
-exit code and replica logs on failure) has not caught one yet. Seed and
-restore times match between the builds.
+over each file `ReplicaClient.LTXFiles` lists, at every level.
 
-Before publishing it: run rollout, crash and chain on it again, and more 1 GB
-runs with verification. Then switch the Dockerfile.
+**Seed failures are explained, and both builds have the cause.** Litestream
+runs a blocking TRUNCATE checkpoint when the WAL passes `DefaultTruncatePageN`
+(121,359 pages, about 500 MB): `INFO forcing truncate checkpoint ...
+wal_size=620060032`. Writes wait behind it for 3-5 s. Each seed request was
+timed with no client timeout, 4 runs per build. Every request slower than
+3 s started within 1-3 s of a forced checkpoint. The two-binary build had
+requests of 3.6 s and 5.06 s. The single binary had none over 1.5 s in those
+runs, because whether the WAL passes 500 MB during a seed is a matter of
+timing. The harness gave each seed request 5 s (`Q_TIMEOUT`), so either
+build could fail. Seeding now has its own timeout (`SEED_TIMEOUT`, default
+60 s).
+
+**Corrupt replica files appeared only while the sandbox disk was full.** Both
+were seen under Azurite, the local emulator: one L1 compaction and one L0.
+There were none in 37 runs on a clean disk.
+
+**The test machine is not reliable.** During these runs the sandbox restarted
+once, and the Docker daemon died more than once. A two-binary run hung until
+the 300 s outer timeout killed it, with no output. Run the comparison on a
+machine with headroom before reading anything into one or two failures.
+
+**For the product:** a single bulk write that grows the WAL past about 500 MB
+stalls writes for a few seconds while Litestream truncates it. Ordinary app
+traffic never gets near that. It may be worth a line in docs/setup.md, or a
+smaller `TruncatePageN`, which gives shorter and more frequent stalls.
+
+Before publishing the single binary, on a reliable machine:
+1. Alternate the two images over 20+ verified 1 GB cold starts each.
+2. Run rollout, crash and chain on the single binary.
+3. Require zero failures that the two-binary image does not also show.
+
+Then switch the Dockerfile.
 
 **Not tried, on purpose:** UPX or other executable packers. They shrink the
 file but decompress it at every start, which costs more start time than the
