@@ -23,7 +23,7 @@ if [ "$TRACK" = sqlite ]; then
   schema() { q "$1" "CREATE TABLE IF NOT EXISTS t(id INTEGER PRIMARY KEY, at TEXT)" >/dev/null &&
              q "$1" "CREATE TABLE IF NOT EXISTS pad(id INTEGER PRIMARY KEY, b BLOB)" >/dev/null; }
   seed_chunk() { # PORT FROM TO   (4000 random bytes a row: does not compress)
-    q "$1" "WITH RECURSIVE c(x) AS (SELECT $2 UNION ALL SELECT x+1 FROM c WHERE x < $3) INSERT INTO pad SELECT x, randomblob(4000) FROM c" >/dev/null; }
+    q "$1" "WITH RECURSIVE c(x) AS (SELECT $2 UNION ALL SELECT x+1 FROM c WHERE x < $3) INSERT INTO pad SELECT x, randomblob(4000) FROM c" >/dev/null; rc=$?; [ $rc = 0 ] || echo "curl rc=$rc after ${SECONDS}s" >&2; return $rc; }
   count() { q "$1" "SELECT count(*) FROM $2" | sed -E 's/.*"rows":\[\[([0-9]+)\]\].*/\1/'; }
   settle() { sleep 3; }
 else
@@ -101,7 +101,7 @@ scen_coldstart() { # MB
   local t_seed; t_seed=$(now_ms)
   while [ $i -le $rows ]; do
     local to=$(( i + chunk - 1 )); [ $to -gt $rows ] && to=$rows
-    seed_chunk $PA $i $to || { log "seed failed at $i"; return 1; }
+    seed_chunk $PA $i $to || { log "seed failed at $i"; replica_logs ra; return 1; }
     i=$(( to + 1 ))
   done
   local seed_ms=$(( $(now_ms) - t_seed ))

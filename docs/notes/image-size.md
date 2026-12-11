@@ -14,36 +14,53 @@ database usually costs more, and that time grows with the database: 0.7 s at
 also costs more than the pull. Halving the image would save something like
 100–300 ms on a cold start, so we have not traded any safety for it.
 
-## What was done
+## What is done
 
 - **The Postgres research track is left out of the image.** `pg-init`,
   `pg-run` and `pg-wrap` (and pgx) build only with `-tags pg`. The harness
   builds with that tag; the image does not. This saves about 1 MB compressed.
 - Binaries are stripped (`-ldflags="-s -w"`) and built with `-trimpath`.
 
-## What was tried and not shipped
+## One binary for warden and quicSQL (built, opt-in, not published yet)
 
-**One binary for warden and quicSQL (`warden quicsql ...`).** This shares one
-Go runtime and one copy of the SQLite library, and saves about 4.5 MB
-compressed. It needs a patch to build: quicSQL's driver (gosqlite.org, a fork
-of modernc.org/sqlite) and modernc.org/sqlite (which Litestream uses) both
-register the `database/sql` name `sqlite` at init. The patch drops modernc's
-registration through a temporary `replace` of the module.
+`warden/build.sh` builds quicSQL into warden (`warden quicsql --config ...`):
+one Go runtime and one copy of the SQLite library. The image drops to about
+12.9 MB compressed, from about 17.6 MB. No fork of quicSQL is needed. warden
+calls quicSQL's own entry point (`quicsql.net/cli.Main`), and serve starts
+`warden quicsql` as its child process, as it started `quicsql` before.
 
-It built and passed every unit test and harness scenario, but 2 of 11 1 GB
-cold-start runs uploaded an LTX file that fails `ltx` verification ("invalid
-page header flags"): once an L1 compaction, once an L0. The two-binary image
-had 0 failures in 8 runs interleaved with those. The disk was close to full
-during those runs. Afterwards, on a clean disk, the single binary passed 6 of
-6. So disk pressure under the Azurite emulator may be the cause. Still, the
-difference between the two images was never explained, and corrupt replica
-files are the one failure this project cannot accept. The saving was worth
-at most a few hundred milliseconds per cold start.
+Building it takes one patch. quicSQL's driver (gosqlite.org, a fork of
+modernc.org/sqlite) and modernc.org/sqlite (which Litestream uses) both
+register the `database/sql` name `sqlite` at init, and two registrations of one
+name panic. `build.sh` drops modernc's one registration line, in a symlinked
+copy of the pinned module used through a temporary go.mod, so gosqlite.org
+serves `sqlite` everywhere. The script stops if that line ever changes. The
+unit tests run on both builds (`./build.sh test ./...`).
 
-If this is tried again, first verify every replica file after each run, with
-`ltx.NewDecoder(r).Verify()` over each file `ReplicaClient.LTXFiles` lists at
-every level. Do that for many runs on both images with plenty of free disk, and
-find the cause before shipping.
+To build that image, edit `image/Dockerfile`: replace the two `go build` lines
+with `./build.sh build -ldflags="-s -w" -o /out/warden ./cmd/warden`, and copy
+only `/out/warden`.
+
+### Evidence so far (1 GB cold start on the harness)
+
+| | runs | seed failed | replica files failing `ltx` verify |
+|---|---|---|---|
+| two binaries (published) | 25 | 0 | 0 |
+| one binary, disk nearly full | 11 | 1 | 2 |
+| one binary, clean disk | 31 | 2 | 0 |
+
+Every replica file was verified after each run: `ltx.NewDecoder(r).Verify()`
+over each file `ReplicaClient.LTXFiles` lists, at every level. The two corrupt
+files (one L1 compaction, one L0) both appeared while the sandbox disk was full,
+and none appeared in 31 runs after it was cleared. The seed failures are most
+likely the harness's 5 s per-request timeout expiring on a 24 MB insert, but
+neither left logs to confirm it. Neither
+reproduced in 21 further runs, and the logging added to catch them (the curl
+exit code and replica logs on failure) has not caught one yet. Seed and
+restore times match between the builds.
+
+Before publishing it: run rollout, crash and chain on it again, and more 1 GB
+runs with verification. Then switch the Dockerfile.
 
 **Not tried, on purpose:** UPX or other executable packers. They shrink the
 file but decompress it at every start, which costs more start time than the

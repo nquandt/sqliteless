@@ -13,7 +13,9 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.28
 	github.com/superfly/ltx v0.5.3
 	golang.org/x/sync v0.24.0
+	gosqlite.org v0.13.0
 	modernc.org/sqlite v1.53.0
+	quicsql.net v0.6.0
 )
 
 require (
@@ -68,7 +70,6 @@ require (
 	golang.org/x/sys v0.49.0 // indirect
 	golang.org/x/text v0.43.0 // indirect
 	google.golang.org/protobuf v1.36.11 // indirect
-	gosqlite.org v0.13.0 // indirect
 	gosqlite.org/blobstore v0.13.0 // indirect
 	gosqlite.org/crypto/keyring v0.13.0 // indirect
 	gosqlite.org/vfs/crypto v0.13.0 // indirect
@@ -78,7 +79,6 @@ require (
 	modernc.org/libc v1.73.4 // indirect
 	modernc.org/mathutil v1.7.1 // indirect
 	modernc.org/memory v1.11.0 // indirect
-	quicsql.net v0.6.0 // indirect
 )
 
 tool quicsql.net/cmd/quicsql

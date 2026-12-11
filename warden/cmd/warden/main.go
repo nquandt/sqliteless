@@ -7,6 +7,8 @@
 //	warden sqlite-init | sqlite-run (init container | sidecar, for the
 //	                                optional sidecar layout)
 //
+//	warden quicsql --config <file>  quicSQL itself, when built in (build.sh)
+//
 // The Postgres research commands (pg-init, pg-run, pg-wrap) are built only
 // with -tags pg; see pg.go.
 //
@@ -52,10 +54,20 @@ func dur(k string, def time.Duration) time.Duration {
 // track, with -tags pg), keyed by name.
 var extra = map[string]func(ctx context.Context, conn, owner string, log *slog.Logger) error{}
 
+// quicsqlMain runs quicSQL when it is built in (-tags quicsql, see quicsql.go).
+var quicsqlMain func()
+
 func main() {
 	if len(os.Args) < 2 {
 		fmt.Fprintln(os.Stderr, "usage: warden serve|sqlite-init|sqlite-run")
 		os.Exit(2)
+	}
+	if os.Args[1] == "quicsql" && quicsqlMain != nil {
+		// quicSQL itself, started by serve as a child process. Dispatch before
+		// any of warden's own setup (logging, GOMEMLIMIT).
+		os.Args = append([]string{"quicsql"}, os.Args[2:]...)
+		quicsqlMain()
+		return
 	}
 	owner := env("WARDEN_OWNER", hostname())
 	log := slog.New(slog.NewTextHandler(os.Stderr, nil)).With("owner", owner, "cmd", os.Args[1])

@@ -193,11 +193,32 @@ func Exec(o Options) error {
 			return err
 		}
 	}
-	bin, err := exec.LookPath("quicsql")
+	bin, args, err := QuicSQL(path)
 	if err != nil {
 		return err
 	}
-	return syscall.Exec(bin, []string{"quicsql", "--config", path}, os.Environ())
+	return syscall.Exec(bin, args, os.Environ())
+}
+
+// BuiltinQuicSQL is set when quicSQL is compiled into this binary (warden
+// quicsql), as in the published image.
+var BuiltinQuicSQL bool
+
+// QuicSQL returns the program and argv that run quicSQL with the config at
+// path: this binary's built-in quicSQL when there is one, else quicsql on PATH.
+func QuicSQL(path string) (string, []string, error) {
+	if BuiltinQuicSQL {
+		self, err := os.Executable()
+		if err != nil {
+			return "", nil, err
+		}
+		return self, []string{"warden", "quicsql", "--config", path}, nil
+	}
+	bin, err := exec.LookPath("quicsql")
+	if err != nil {
+		return "", nil, err
+	}
+	return bin, []string{"quicsql", "--config", path}, nil
 }
 
 func hash(token string) string {

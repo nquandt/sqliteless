@@ -378,7 +378,11 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	srv := &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
 
-	cmd := exec.Command("quicsql", "--config", path)
+	bin, args, err := QuicSQL(path)
+	if err != nil {
+		return err
+	}
+	cmd := &exec.Cmd{Path: bin, Args: args}
 	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 	if lim := LimitsFor(o.MemoryLimit); lim.GoMemLimit > 0 && os.Getenv("GOMEMLIMIT") == "" {
 		cmd.Env = append(os.Environ(), fmt.Sprintf("GOMEMLIMIT=%d", lim.GoMemLimit))
