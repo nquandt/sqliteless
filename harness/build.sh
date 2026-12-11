@@ -11,7 +11,8 @@ if [ ! -f certs/azurite.crt ]; then
     -subj "/CN=devstoreaccount1.blob.azurite" \
     -addext "subjectAltName=DNS:devstoreaccount1.blob.azurite,DNS:azurite,DNS:localhost,IP:127.0.0.1" 2>/dev/null
 fi
-(cd ../warden && CGO_ENABLED=0 go build -trimpath -o ../harness/bin/warden ./cmd/warden)
+# The Postgres track needs the pg-* commands, which the product build leaves out.
+(cd ../warden && CGO_ENABLED=0 go build -trimpath -tags pg -o ../harness/bin/warden ./cmd/warden)
 if [ ! -x bin/wal-g ]; then
   curl -sSL https://github.com/wal-g/wal-g/releases/download/v3.0.11/wal-g-pg-24.04-amd64.tar.gz | tar xz -C bin
   mv bin/wal-g-pg-24.04-amd64 bin/wal-g

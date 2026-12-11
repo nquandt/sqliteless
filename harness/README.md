@@ -55,6 +55,13 @@ Q_TIMEOUT=180 ./run.sh sqlite coldstart 1000        # slow seeding at small size
 
 Results append to `results/<track>.jsonl`; container logs go to `results/logs/`.
 
+Azurite 3.38.0 corrupts committed blobs when a client aborts an upload, which
+Litestream does on every handoff that catches one in flight. The harness
+patches that when it starts Azurite (`tools/azurite-fix.js`, on unless
+`AZURITE_FIX=0`); see docs/notes/image-size.md. `tools/ab.sh` compares two
+builds of the product image (`CAPTURE=1` saves corrupt replica
+files, `KEEP_AZ=1` keeps Azurite's access log for each run).
+
 Azurite runs over HTTPS with Azure-style host names
 (`devstoreaccount1.blob.azurite:10000`), because WAL-G only builds
 `https://<account>.blob.<suffix>` URLs. `certs/` holds a throwaway dev cert;

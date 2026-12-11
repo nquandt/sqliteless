@@ -38,14 +38,15 @@ RUN --mount=type=secret,id=extra_ca,required=false \
     go mod download
 COPY warden/ ./
 COPY --from=explorer /src/warden/explorer/dist/ ./explorer/dist/
-# quicSQL is pinned as a Go tool in warden/go.mod (checksums in go.sum).
-RUN GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /out/warden ./cmd/warden && \
-    GOOS=$TARGETOS GOARCH=$TARGETARCH go build -ldflags="-s -w" -o /out/quicsql quicsql.net/cmd/quicsql
+# One binary: build.sh builds quicSQL (pinned in warden/go.mod, checksums in
+# go.sum) into warden, which serve runs as `warden quicsql`. See
+# docs/notes/image-size.md.
+RUN GOOS=$TARGETOS GOARCH=$TARGETARCH ./build.sh build -ldflags="-s -w" -o /out/warden ./cmd/warden
 
 FROM ${BASE}
 LABEL org.opencontainers.image.source=https://github.com/nquandt/sqliteless \
       org.opencontainers.image.description="Scale-to-zero SQLite: quicSQL + warden (Litestream to Azure Blob)"
-COPY --from=build /out/quicsql /out/warden /usr/local/bin/
+COPY --from=build /out/warden /usr/local/bin/
 WORKDIR /data
 EXPOSE 7775 7790
 ENTRYPOINT ["/usr/local/bin/warden"]

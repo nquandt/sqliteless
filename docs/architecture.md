@@ -118,6 +118,15 @@ sequenceDiagram
   Note over I: back to 0 replicas, EmptyDir discarded
 ```
 
+Before step 4 the platform pulls the image, which is small on purpose: about
+17 MB compressed. It holds two static Go binaries, warden (with the explorer
+built in) and quicSQL, on a distroless base. At that size the pull is a
+fraction of a second. Most of a cold start is spent scheduling the replica and
+restoring the database, and the restore grows with the database (see the cold
+start numbers in the README). An image in a registry in the app's region
+(`deploy.sh` builds into Azure Container Registry by default) pulls fastest.
+See [notes/image-size.md](notes/image-size.md).
+
 ## 4. A new deployment while the old one is serving
 
 ```mermaid
