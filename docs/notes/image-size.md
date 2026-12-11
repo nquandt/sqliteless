@@ -1,8 +1,9 @@
 # Image size and cold starts
 
-The published image (`ghcr.io/nquandt/sqliteless`) is about 17–18 MB
-compressed: a distroless static base (~0.7 MB), the warden binary (with the
-explorer built in) and the quicSQL binary.
+The published image (`ghcr.io/nquandt/sqliteless`) is about 13 MB
+compressed: a distroless static base (~0.7 MB) and one binary, warden, with
+the explorer and quicSQL built in. It was about 17.6 MB with quicSQL as a
+second binary.
 
 ## What the size costs
 
@@ -21,7 +22,7 @@ also costs more than the pull. Halving the image would save something like
   builds with that tag; the image does not. This saves about 1 MB compressed.
 - Binaries are stripped (`-ldflags="-s -w"`) and built with `-trimpath`.
 
-## One binary for warden and quicSQL (built, opt-in, not published yet)
+## One binary for warden and quicSQL (published)
 
 `warden/build.sh` builds quicSQL into warden (`warden quicsql --config ...`):
 one Go runtime and one copy of the SQLite library. The image drops to about
@@ -37,9 +38,9 @@ copy of the pinned module used through a temporary go.mod, so gosqlite.org
 serves `sqlite` everywhere. The script stops if that line ever changes. The
 unit tests run on both builds (`./build.sh test ./...`).
 
-To build that image, edit `image/Dockerfile`: replace the two `go build` lines
-with `./build.sh build -ldflags="-s -w" -o /out/warden ./cmd/warden`, and copy
-only `/out/warden`.
+`image/Dockerfile` builds it with `./build.sh build -ldflags="-s -w" -o
+/out/warden ./cmd/warden` and copies only `/out/warden`. The two-binary image
+it replaced is `image/Dockerfile` at 7b988e7.
 
 ### Result: no failure is specific to the single binary
 
@@ -150,9 +151,9 @@ smaller `TruncatePageN`, which gives shorter and more frequent stalls.
 
 ### Recommendation
 
-Publish the single binary: switch `image/Dockerfile` as described above. Every
-failure seen came from the emulator, both images hit it at similar rates, and
-with the emulator fixed both are clean. Not done yet, pending approval.
+Publish the single binary. Every failure seen came from the emulator, both
+images hit it at similar rates, and with the emulator fixed both are clean.
+Done: `image/Dockerfile` builds the single binary.
 
 **Not tried, on purpose:** UPX or other executable packers. They shrink the
 file but decompress it at every start, which costs more start time than the

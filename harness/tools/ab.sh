@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
-# Usage (from repo root): build images sqliteless-sqlite:ship (image/Dockerfile) and
-# sqliteless-sqlite:one (single binary), both on BASE=gcr.io/distroless/static-debian12:debug,
+# A/B two builds of the product image, tagged sqliteless-sqlite:ship and sqliteless-sqlite:one.
+# For the single-binary decision (docs/notes/image-size.md), :ship was image/Dockerfile at
+# 7b988e7 (warden + quicsql) and :one the single binary image/Dockerfile builds now.
+# Usage (from repo root): build both on BASE=gcr.io/distroless/static-debian12:debug,
 # and harness/bin/ltxcheck (cd warden && CGO_ENABLED=0 go build -o ../harness/bin/ltxcheck ./cmd/ltxcheck); then ROUNDS=20 harness/tools/ab.sh
 # Alternate ship/one on the 1 GB cold start, clean storage per run; verify every LTX file.
 # OUT_DIR (default /tmp/sqliteless-ab) gets each run's output and full ltxcheck listing.

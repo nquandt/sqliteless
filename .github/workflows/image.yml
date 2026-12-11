@@ -36,7 +36,7 @@ jobs:
       - name: Test
         working-directory: warden
         # -tags pg: the Postgres research commands, left out of the image.
-        # build.sh: the opt-in single binary (quicSQL built in).
+        # build.sh: the image's build, quicSQL built into warden.
         run: |
           go vet ./... && go vet -tags pg ./... && go test ./...
           ./build.sh vet ./... && ./build.sh test ./...
