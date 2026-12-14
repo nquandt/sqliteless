@@ -492,8 +492,9 @@ Each time a snapshot is due (and each time a replica starts), snapshots older
 than `SQLITELESS_SNAPSHOT_RETENTION` (default `24h`) are deleted, except the
 newest, and so are the change files before them. A restore needs a snapshot
 at or before its target, so it reaches back to the oldest snapshot left.
-With the defaults that is between a few minutes and 24 hours: just after the
-daily snapshot the previous one is deleted. `warden restore --list` shows the
+With the defaults that is anywhere from 24 hours down to almost nothing:
+just after the daily snapshot the previous one is deleted, so only states
+since that snapshot remain. `warden restore --list` shows the
 current earliest point.
 
 To keep at least N of history, set `SQLITELESS_SNAPSHOT_RETENTION` to N plus
