@@ -98,13 +98,14 @@ RESOURCE_GROUP=rg-sqliteless LOCATION=eastus ./deploy/azure/deploy.sh
 
 What happens:
 
-1. The resource group and a Basic container registry are created if missing.
-2. `az acr build` builds `image/Dockerfile` in the registry (no local Docker
-   needed). To skip both, use the published image:
-   `IMAGE=ghcr.io/nquandt/sqliteless:latest` (no registry, no $5/month).
+1. The resource group is created if missing.
+2. The image is the one CI published to GitHub Container Registry for the
+   commit (`ghcr.io/nquandt/sqliteless:sha-<short SHA>`; no local Docker and no
+   registry to pay for). To use another, set `IMAGE`, e.g.
+   `IMAGE=ghcr.io/nquandt/sqliteless:latest`.
 3. A 64-character token is generated (or `SQLITELESS_TOKEN` is used).
 4. `main.bicep` deploys a storage account (shared keys off), a managed
-   identity with Blob and registry access, a Log Analytics workspace, a
+   identity with Blob access, a Log Analytics workspace, a
    Container Apps environment, and the app.
 5. The script prints the URL (`https://ca-sqliteless.<env>.<region>.azurecontainerapps.io/app/`)
    and the token. **Save the token**: it exists only as a Container App
@@ -123,7 +124,7 @@ again.
 
 Options: `NAME` (resource prefix, also the Blob folder), `SIZE`
 (`small`/`medium`/`large`), `MIN_REPLICAS` (`0` scale to zero, `1` always
-warm), `TAG`, `ACR_NAME`. A read-only token is a template parameter
+warm), `TAG`. A read-only token is a template parameter
 (`readToken`); pass it with `az deployment group create` (see the deploy
 README).
 
