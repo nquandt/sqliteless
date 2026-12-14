@@ -45,10 +45,15 @@ type monitor struct {
 	// size returns page_count * page_size (WAL included); nil or an error
 	// falls back to the file's size.
 	size func() (int64, error)
+	// every is the limits check's interval (Config.MonitorInterval; 15 s).
+	every time.Duration
 }
 
 func newMonitor(c Config) *monitor {
-	m := &monitor{c: c, log: c.Log, pressure: make(chan struct{})}
+	m := &monitor{c: c, log: c.Log, pressure: make(chan struct{}), every: c.MonitorInterval}
+	if m.every <= 0 {
+		m.every = 15 * time.Second
+	}
 	m.last = m.check()
 	return m
 }
@@ -112,9 +117,10 @@ func (m *monitor) check() Status {
 	return s
 }
 
-// run checks limits every 15 s and memory every second until stop closes.
+// run checks limits every m.every (15 s) and memory every second until stop
+// closes.
 func (m *monitor) run(stop <-chan struct{}) {
-	slow := time.NewTicker(15 * time.Second)
+	slow := time.NewTicker(m.every)
 	fast := time.NewTicker(time.Second)
 	defer slow.Stop()
 	defer fast.Stop()
