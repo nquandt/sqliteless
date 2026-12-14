@@ -24,6 +24,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -38,6 +39,19 @@ func env(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func boolEnv(k string, def bool) bool {
+	v := os.Getenv(k)
+	if v == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(v)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "warden: %s=%q: want true or false\n", k, v)
+		os.Exit(2)
+	}
+	return b
 }
 
 func dur(k string, def time.Duration) time.Duration {
@@ -152,6 +166,8 @@ func main() {
 			MaxDBBytes:      maxDB,
 			MemoryLimit:     memLimit,
 			MemoryRestartAt: restartPct / 100,
+
+			ExitAfterHandover: boolEnv("WARDEN_EXIT_AFTER_HANDOVER", true),
 		}
 	}
 
@@ -234,7 +250,9 @@ func serveOptions(log *slog.Logger) serve.Options {
 // The server runs on its own context, so it keeps answering reads while the
 // tracker hands over; the tracker stops it (StopApp) before releasing the gate.
 // If the server dies on its own, the tracker hands over and the process exits
-// with an error, so the platform restarts the replica.
+// with an error, so the platform restarts the replica. After a lease-break
+// handover (WARDEN_EXIT_AFTER_HANDOVER) the tracker stops the server and
+// returns nil: the process exits 0.
 func runAll(ctx context.Context, o serve.Options, c sqlitetrack.Config, log *slog.Logger) error {
 	c.DBPath = o.DBPath
 	if err := sqlitetrack.Init(ctx, c); err != nil {
@@ -248,6 +266,7 @@ func runAll(ctx context.Context, o serve.Options, c sqlitetrack.Config, log *slo
 	defer stopServe()
 	serveDone := make(chan struct{})
 	var serveErr error
+	var serverDied atomic.Bool
 	go func() {
 		serveErr = serve.Run(sctx, o, log)
 		close(serveDone)
@@ -260,6 +279,7 @@ func runAll(ctx context.Context, o serve.Options, c sqlitetrack.Config, log *slo
 		case <-serveDone:
 			if sctx.Err() == nil {
 				log.Error("server exited; handing over", "err", serveErr)
+				serverDied.Store(true)
 				stopRun()
 			}
 		case <-rctx.Done():
@@ -273,8 +293,11 @@ func runAll(ctx context.Context, o serve.Options, c sqlitetrack.Config, log *slo
 	err := sqlitetrack.Run(rctx, c)
 	stopServe()
 	<-serveDone
-	if err == nil && ctx.Err() == nil {
+	if err == nil && serverDied.Load() {
 		err = fmt.Errorf("server exited: %v", serveErr)
+	}
+	if err == nil && ctx.Err() == nil {
+		log.Info("exit: handed over after a lease break; another replica owns the database")
 	}
 	return err
 }

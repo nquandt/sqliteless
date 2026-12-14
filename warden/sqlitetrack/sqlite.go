@@ -5,7 +5,11 @@
 //	      lease ID to the sidecar through the shared volume.
 //	run:  keep the lease, replicate, and own the write gate. On a handoff
 //	      request or SIGTERM: close the gate, final sync, record the TXID,
-//	      release the lease.
+//	      release the lease. After a handoff request (another replica broke
+//	      the lease) run then returns by itself (Config.ExitAfterHandover):
+//	      the other replica owns the database, and a warden that stays up
+//	      with its gate closed only makes the app look healthy while every
+//	      write fails.
 package sqlitetrack
 
 import (
@@ -17,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -63,6 +68,53 @@ type Config struct {
 	MemoryLimit     int64         // the container's memory limit (0: none known)
 	MemoryRestartAt float64       // hand over and exit when memory stays above this share of the limit (0: never)
 	MonitorInterval time.Duration // how often the limits are checked (0: 15 s)
+
+	// ExitAfterHandover: after a lease-break handover (another replica broke
+	// the lease and now owns the database), and after a lost lease, Run
+	// returns at once instead of waiting for a stop signal with the gate
+	// closed. A lease-break handover returns nil (exit 0: nothing failed; the
+	// platform decides whether to start a replacement), a lost lease an
+	// error. The server (StopApp) is stopped first. In the sidecar mode the
+	// gate child keeps the write lock until the app has closed the database,
+	// so whatever runs the app must stop it when warden exits.
+	// WARDEN_EXIT_AFTER_HANDOVER, default true.
+	ExitAfterHandover bool
+
+	// Test seams: the lease and the replica, in place of Azure Blob.
+	testLease   func(id string) (leaseOps, error)
+	testReplica litestream.ReplicaClient
+}
+
+// leaseOps is what Run needs of the lease: *lease.Held and its Client.
+type leaseOps interface {
+	Keep(ctx context.Context, events chan<- lease.Event)
+	Release(ctx context.Context) error
+	WriteHandoff(ctx context.Context, ho lease.Handoff) error
+}
+
+type azureLease struct {
+	*lease.Held
+	c *lease.Client
+}
+
+func (a azureLease) WriteHandoff(ctx context.Context, ho lease.Handoff) error {
+	return a.c.WriteHandoff(ctx, ho)
+}
+
+// adoptLease wraps the lease ID that init acquired.
+func (c Config) adoptLease(id string) (leaseOps, error) {
+	if c.testLease != nil {
+		return c.testLease(id)
+	}
+	lc, err := c.leaseClient()
+	if err != nil {
+		return nil, err
+	}
+	held, err := lc.Adopt(id)
+	if err != nil {
+		return nil, err
+	}
+	return azureLease{Held: held, c: lc}, nil
 }
 
 func (c Config) leaseIDPath() string {
@@ -94,7 +146,11 @@ func (c Config) replicaClient() *abs.ReplicaClient {
 
 func (c Config) newDB() *litestream.DB {
 	db := litestream.NewDB(c.DBPath)
-	db.Replica = litestream.NewReplicaWithClient(db, c.replicaClient())
+	var rc litestream.ReplicaClient = c.replicaClient()
+	if c.testReplica != nil {
+		rc = c.testReplica
+	}
+	db.Replica = litestream.NewReplicaWithClient(db, rc)
 	if c.SyncInterval > 0 {
 		db.Replica.SyncInterval = c.SyncInterval
 	}
@@ -370,6 +426,31 @@ func (g *gate) release(timeout time.Duration) {
 	}
 }
 
+// detach asks the gate child to exit once the app is gone, and waits up to
+// wait for it. Unlike release it never kills the child: if the app still has
+// the database open, the child keeps the write lock after this process exits
+// (it is not killed with its parent) and exits by itself once the app has
+// closed the database. For the sidecar mode, where nothing in this process
+// can stop the app: killing the gate there would let the app commit writes
+// that nobody replicates.
+func (g *gate) detach(wait time.Duration) bool {
+	g.mu.Lock()
+	cmd, stdin := g.cmd, g.stdin
+	g.mu.Unlock()
+	if cmd == nil {
+		return true
+	}
+	_ = stdin.Close()
+	done := make(chan struct{})
+	go func() { _ = cmd.Wait(); close(done) }()
+	select {
+	case <-done:
+		return true
+	case <-time.After(wait):
+		return false
+	}
+}
+
 // errDBClosed is the monitor's size check once the store is closing.
 var errDBClosed = errors.New("database closed")
 
@@ -423,11 +504,7 @@ func Run(ctx context.Context, c Config) error {
 	if err != nil {
 		return fmt.Errorf("no lease from init: %w", err)
 	}
-	lc, err := c.leaseClient()
-	if err != nil {
-		return err
-	}
-	held, err := lc.Adopt(string(idb))
+	held, err := c.adoptLease(string(idb))
 	if err != nil {
 		return err
 	}
@@ -450,22 +527,40 @@ func Run(ctx context.Context, c Config) error {
 	var (
 		mu    sync.Mutex
 		state = "serving"
+		why   string // why this replica is no longer the writer
 	)
-	setState := func(s string) { mu.Lock(); state = s; mu.Unlock() }
-	getState := func() string { mu.Lock(); defer mu.Unlock(); return state }
+	setState := func(s, reason string) { mu.Lock(); state, why = s, reason; mu.Unlock() }
+	getState := func() (string, string) { mu.Lock(); defer mu.Unlock(); return state, why }
 
 	mon, stopMon := startMonitor(c, db)
 	defer stopMon()
 
 	if c.HealthAddr != "" {
 		mux := http.NewServeMux()
+		// /health is 200 only while this replica is the writer: it holds the
+		// lease, replicates, and the gate is open. From the first step of a
+		// handover (or a lost lease) on it is 503, with the reason in the body,
+		// so a probe or an app health check never sees a replica that can no
+		// longer write as healthy.
 		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+			st, reason := getState()
+			closed := g.IsClosed()
+			writer := st == "serving" && !closed
 			pos, _ := db.Pos()
 			rpos := db.Replica.Pos()
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"state": getState(), "gate_closed": g.IsClosed(), "txid": pos.TXID.String(),
+			body := map[string]any{
+				"state": st, "writer": writer, "gate_closed": closed, "txid": pos.TXID.String(),
 				"replica_txid": rpos.TXID.String(), "owner": c.Owner,
-			})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			if !writer {
+				if reason == "" {
+					reason = "write gate closed"
+				}
+				body["reason"] = reason
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}
+			_ = json.NewEncoder(w).Encode(body)
 		})
 		// /ready is the main container's readiness probe (the containers of a
 		// replica share localhost): writes are only accepted while this
@@ -476,13 +571,20 @@ func Run(ctx context.Context, c Config) error {
 			_ = json.NewEncoder(w).Encode(mon.Status())
 		})
 		mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
-			if getState() != "serving" || g.IsClosed() {
-				http.Error(w, getState(), http.StatusServiceUnavailable)
+			if st, _ := getState(); st != "serving" || g.IsClosed() {
+				http.Error(w, st, http.StatusServiceUnavailable)
 				return
 			}
 			_, _ = w.Write([]byte("ok\n"))
 		})
-		go http.ListenAndServe(c.HealthAddr, mux)
+		ln, err := net.Listen("tcp", c.HealthAddr)
+		if err != nil {
+			c.Log.Error("health listener", "addr", c.HealthAddr, "err", err)
+		} else {
+			srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+			go func() { _ = srv.Serve(ln) }()
+			defer srv.Close()
+		}
 	}
 
 	events := make(chan lease.Event, 1)
@@ -500,7 +602,7 @@ func Run(ctx context.Context, c Config) error {
 	// after the replica's position exist only on this replica's disk.
 	handOver := func(reason string) error {
 		t0 := time.Now()
-		setState("draining:" + reason)
+		setState("draining:"+reason, "handing over ("+reason+"): the write gate is closing")
 		budget := c.DrainWait - 5*time.Second
 		if budget < 15*time.Second {
 			budget = 15 * time.Second
@@ -526,7 +628,7 @@ func Run(ctx context.Context, c Config) error {
 		c.Log.Info("handoff step", "step", "synced", "txid", local.TXID.String(),
 			"replica_txid", replicated.TXID.String(), "ms", time.Since(t0).Milliseconds())
 		if replicated.TXID < local.TXID {
-			setState("failed")
+			setState("failed", "final sync incomplete: not handed over")
 			c.Log.Error("final sync incomplete: not handing over", "err", closeErr,
 				"local_txid", local.TXID.String(), "replica_txid", replicated.TXID.String())
 			return fmt.Errorf("final sync: blob has %s, local %s: %v", replicated.TXID, local.TXID, closeErr)
@@ -534,14 +636,18 @@ func Run(ctx context.Context, c Config) error {
 		if closeErr != nil {
 			c.Log.Warn("close litestream", "err", closeErr)
 		}
-		if err := lc.WriteHandoff(cctx, lease.Handoff{Owner: c.Owner, Position: replicated.TXID.String(), At: time.Now(), Clean: true}); err != nil {
+		if err := held.WriteHandoff(cctx, lease.Handoff{Owner: c.Owner, Position: replicated.TXID.String(), At: time.Now(), Clean: true}); err != nil {
 			c.Log.Error("write handoff", "err", err)
 		}
 		stopKeep()
 		if err := held.Release(cctx); err != nil {
 			c.Log.Warn("release", "err", err)
 		}
-		setState("handed-over")
+		if reason == "lease-break" {
+			setState("handed-over", "handed over: another replica broke the lease and owns the database")
+		} else {
+			setState("handed-over", "handed over ("+reason+")")
+		}
 		c.Log.Info("handed over", "reason", reason, "txid", replicated.TXID.String(),
 			"gate_ms", gateMS, "total_ms", time.Since(t0).Milliseconds())
 		return nil
@@ -554,6 +660,20 @@ func Run(ctx context.Context, c Config) error {
 		}
 		g.release(c.DrainWait)
 	}
+	// exitRelease is release for an exit that no stop signal asked for. With
+	// a server of its own (warden serve) that is release. In the sidecar mode
+	// the app is not this process's to stop: the gate child keeps the write
+	// lock until the app has closed the database, even after this process
+	// exits, so the app can never commit a write nobody replicates.
+	exitRelease := func() {
+		if c.StopApp != nil {
+			release()
+			return
+		}
+		if !g.detach(2 * time.Second) {
+			c.Log.Warn("another process still has the database open: the gate keeps the write lock until it closes it; stop the app when warden exits")
+		}
+	}
 
 	select {
 	case ev := <-events:
@@ -563,6 +683,15 @@ func Run(ctx context.Context, c Config) error {
 				release()
 				return err
 			}
+			if c.ExitAfterHandover {
+				// Another replica owns the database now. Staying up with the
+				// gate closed would only keep a replica that cannot write
+				// looking alive: exit, and let the platform decide whether to
+				// start a replacement.
+				c.Log.Info("handed over after a lease break: exiting")
+				exitRelease()
+				return nil
+			}
 			// Keep serving reads (gate stays closed) until the platform stops us,
 			// then hold the gate until the app has exited.
 			<-ctx.Done()
@@ -570,12 +699,16 @@ func Run(ctx context.Context, c Config) error {
 			return nil
 		case lease.Lost:
 			// Someone else may already be writing: no final sync, stop at once.
-			setState("lost")
+			setState("lost", "lease lost: another replica may be writing")
 			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = g.Close(cctx)
 			cancel()
 			_ = db.Replica.Stop(true)
 			c.Log.Error("lease lost: gate closed, replication stopped")
+			if c.ExitAfterHandover {
+				exitRelease()
+				return errors.New("lease lost: gate closed, exiting")
+			}
 			<-ctx.Done()
 			release()
 			return errors.New("lease lost")
@@ -589,10 +722,10 @@ func Run(ctx context.Context, c Config) error {
 		// handover keeps every acknowledged write, and the platform restarts
 		// the container, which restores and serves again.
 		if err := handOver("memory"); err != nil {
-			release()
+			exitRelease()
 			return err
 		}
-		release()
+		exitRelease()
 		return errors.New("memory near the limit: handed over; exiting so the container restarts")
 	}
 	return nil
