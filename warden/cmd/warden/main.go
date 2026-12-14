@@ -262,6 +262,10 @@ func runAll(ctx context.Context, o serve.Options, c sqlitetrack.Config, log *slo
 		return nil
 	}
 
+	// The gateway refuses new writes from the first step of a handover.
+	fence := &serve.Fence{}
+	o.Fence = fence
+	c.Fence = func() { fence.Close(time.Second) }
 	sctx, stopServe := context.WithCancel(context.Background())
 	defer stopServe()
 	serveDone := make(chan struct{})

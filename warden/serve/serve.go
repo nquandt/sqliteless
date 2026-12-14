@@ -46,6 +46,10 @@ type Options struct {
 	// StatusURL is warden's /status, relayed at /_sqliteless/status
 	// (default http://127.0.0.1:7790/status).
 	StatusURL string
+	// Fence, when closed, makes the gateway refuse new writes with 503 (see
+	// fence.go). The tracker closes it when a handover starts. Nil: Run makes
+	// one, closed when Run is stopped.
+	Fence *Fence
 }
 
 // Limits are the quicSQL caps derived from MemoryLimit (zero: quicSQL defaults).
