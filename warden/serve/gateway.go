@@ -106,6 +106,7 @@ type Gateway struct {
 func NewGateway(ctx context.Context, o Options, upstream *url.URL, log *slog.Logger) *Gateway {
 	g := &Gateway{opts: o, log: log}
 	p := httputil.NewSingleHostReverseProxy(upstream)
+	p.Transport = upstreamTransport()
 	p.FlushInterval = -1 // stream backups and long responses as they come
 	p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
 		writeJSONErr(w, http.StatusBadGateway, "database not ready: "+err.Error())
@@ -120,6 +121,38 @@ func NewGateway(ctx context.Context, o Options, upstream *url.URL, log *slog.Log
 		g.explorer = explorerHandler(o.Explorer)
 	}
 	return g
+}
+
+// upstreamTransport is the proxy's connection pool to quicSQL on loopback.
+// http.DefaultTransport keeps only 2 idle connections per host, so under
+// concurrent requests most backend connections were thrown away after one
+// response; keep enough for a busy replica. Idle connections are closed after
+// 60 s, before quicSQL's own 120 s idle timeout, so the proxy does not send a
+// request on a connection quicSQL is closing.
+func upstreamTransport() *http.Transport {
+	return &http.Transport{
+		Proxy:                 nil, // loopback: never through HTTP(S)_PROXY
+		DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   64,
+		IdleConnTimeout:       60 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+}
+
+// proxy forwards r to quicSQL. Full duplex: by default Go's HTTP/1 server
+// drains and closes the request body when the response headers are flushed.
+// The proxy flushes them as soon as quicSQL answers (a Hrana cursor commits
+// its status line before the batch runs), and at that moment the outbound
+// transport may still be reading the same body for its final EOF. It then
+// gets "invalid Read on closed Body", treats it as a write error and closes
+// the backend connection while the response is streaming: the client sees a
+// truncated body ("ReverseProxy read error during body copy: use of closed
+// network connection"). Full duplex leaves the body alone until the handler
+// returns.
+func (g *Gateway) proxy(w http.ResponseWriter, r *http.Request) {
+	_ = http.NewResponseController(w).EnableFullDuplex() // HTTP/2 is always full duplex
+	g.upstream.ServeHTTP(w, r)
 }
 
 // rootPaths are the database endpoints a client reaches when its URL lacks the
@@ -151,7 +184,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveConfig(w)
 		return
 	case r.URL.Path == "/_health":
-		g.upstream.ServeHTTP(w, r)
+		g.proxy(w, r)
 		return
 	}
 
@@ -168,7 +201,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"mode": g.mode()})
 			return
 		}
-		g.upstream.ServeHTTP(w, r)
+		g.proxy(w, r)
 		return
 	}
 
@@ -200,7 +233,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r = r.Clone(r.Context())
 	r.Header.Set("Authorization", "Bearer "+internal)
-	g.upstream.ServeHTTP(w, r)
+	g.proxy(w, r)
 }
 
 // tokenOK reports whether the request carries the read-write or read-only token.
