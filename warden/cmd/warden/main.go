@@ -75,11 +75,31 @@ func main() {
 	// Storage: AZURE_STORAGE_ACCOUNT, and either AZURE_STORAGE_KEY or nothing
 	// (then managed identity through Azure's default credential chain; set
 	// AZURE_CLIENT_ID for a user-assigned identity). AZURE_BLOB_ENDPOINT
-	// overrides the endpoint (Azurite, sovereign clouds).
+	// overrides the endpoint (Azurite, sovereign clouds). Or
+	// AZURE_STORAGE_CONNECTION_STRING (with AccountKey): its account, key and
+	// blob endpoint fill in whichever of the above are unset, for the lease
+	// and for Litestream's restore and replication alike.
 	account := os.Getenv("AZURE_STORAGE_ACCOUNT")
 	key := os.Getenv("AZURE_STORAGE_KEY")
-	endpoint := env("AZURE_BLOB_ENDPOINT", "https://"+account+".blob.core.windows.net/")
+	defaultEndpoint := "https://" + account + ".blob.core.windows.net/"
 	conn := os.Getenv("AZURE_STORAGE_CONNECTION_STRING")
+	if conn != "" {
+		cs, err := sqlitetrack.ParseConnString(conn)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "warden: AZURE_STORAGE_CONNECTION_STRING:", err)
+			os.Exit(2)
+		}
+		if account != "" && account != cs.Account {
+			fmt.Fprintf(os.Stderr, "warden: AZURE_STORAGE_ACCOUNT %q and the connection string's AccountName %q differ\n", account, cs.Account)
+			os.Exit(2)
+		}
+		account = cs.Account
+		if key == "" {
+			key = cs.Key
+		}
+		defaultEndpoint = cs.Endpoint
+	}
+	endpoint := env("AZURE_BLOB_ENDPOINT", defaultEndpoint)
 	if conn == "" && key != "" {
 		conn = fmt.Sprintf("DefaultEndpointsProtocol=%s;AccountName=%s;AccountKey=%s;BlobEndpoint=%s;",
 			strings.SplitN(endpoint, ":", 2)[0], account, key, endpoint)

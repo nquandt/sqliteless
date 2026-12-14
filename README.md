@@ -216,9 +216,10 @@ them:
 
 | Variable | Default | Meaning |
 | --- | --- | --- |
-| `AZURE_STORAGE_ACCOUNT` | | storage account (required) |
+| `AZURE_STORAGE_ACCOUNT` | | storage account (required unless the connection string names it) |
 | `AZURE_STORAGE_KEY` | | shared key; without it the managed identity is used (`AZURE_CLIENT_ID` picks a user-assigned one) |
-| `AZURE_BLOB_ENDPOINT` | `https://<account>.blob.core.windows.net/` | blob endpoint |
+| `AZURE_STORAGE_CONNECTION_STRING` | | instead of the two above: `AccountName`, `AccountKey` and `BlobEndpoint` (or `EndpointSuffix`) are read from it, for restore, replication and the lease; SAS connection strings are not supported |
+| `AZURE_BLOB_ENDPOINT` | `https://<account>.blob.core.windows.net/` | blob endpoint (overrides the connection string's) |
 | `WARDEN_CONTAINER` | `sqliteless` | blob container |
 | `WARDEN_PREFIX` | `db/default/app` | blob prefix for this database |
 | `WARDEN_DB` | `/data/app.db` | local database path |
