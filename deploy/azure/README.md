@@ -22,13 +22,14 @@ Needs `az` (logged in), `git`, `openssl`.
 RESOURCE_GROUP=rg-sqliteless LOCATION=eastus ./deploy/azure/deploy.sh
 ```
 
-The script creates the resource group and a Basic ACR if needed, builds the
-image with `az acr build`, generates a token if `SQLITELESS_TOKEN` is unset,
-deploys, and prints the database URL and the token. Store the token; it is
+The script creates the resource group if needed, deploys the image CI published
+to `ghcr.io/nquandt/sqliteless` for the current commit (`sha-<short SHA>`; nothing
+is built here), generates a token if `SQLITELESS_TOKEN` is unset, deploys, and
+prints the database URL and the token. Store the token; it is
 only kept as a Container App secret.
 
-Options: `NAME`, `DATABASE_NAME`, `IMAGE` (a published image such as
-`ghcr.io/nquandt/sqliteless:latest`: no registry, no build), `ACR_NAME`, `TAG`, `SIZE` (`xsmall` | `small` | `medium` | `large`), `MAX_DB_SIZE`,
+Options: `NAME`, `DATABASE_NAME`, `IMAGE` (default: the GHCR image for
+HEAD; e.g. `ghcr.io/nquandt/sqliteless:latest`), `TAG`, `SIZE` (`xsmall` | `small` | `medium` | `large`), `MAX_DB_SIZE`,
 `MIN_REPLICAS` (`0` or `1`), `AUTH` (`token` | `entra`), `EXPLORER`
 (`true`), and for Entra `WRITERS`, `READERS`, `ASSIGN_ME` and
 `ENTRA_CLIENT_ID` (see [Auth](#auth)).

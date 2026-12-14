@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Deploy sqliteless: build the image in Azure Container Registry, or use a
-# published one (IMAGE=ghcr.io/nquandt/sqliteless:latest).
+# Deploy sqliteless from the image published to GitHub Container Registry
+# (ghcr.io/nquandt/sqliteless, built by CI). Nothing is built here.
 #
 #   RESOURCE_GROUP=rg-sqliteless LOCATION=eastus ./deploy/azure/deploy.sh
 #
@@ -9,11 +9,10 @@
 #   LOCATION         required when the resource group does not exist yet
 #   NAME             resource name prefix (default: sqliteless)
 #   DATABASE_NAME    database name, the URL path /<name>/ (default: app)
-#   IMAGE            use this image instead of building one, e.g.
-#                    ghcr.io/nquandt/sqliteless:latest (public: no registry,
-#                    no build, no registry cost)
-#   ACR_NAME         registry to create/use when building (default: acr<name><hash>)
-#   TAG              image tag (default: git short SHA)
+#   IMAGE            image to deploy (default: ghcr.io/nquandt/sqliteless:sha-<short
+#                    SHA of HEAD>, the image CI published for this commit), e.g.
+#                    ghcr.io/nquandt/sqliteless:latest
+#   TAG              deployment name suffix (default: git short SHA)
 #   AUTH             token (default): built-in bearer tokens
 #                    entra: Container Apps Easy Auth with Microsoft Entra tokens
 #   SQLITELESS_TOKEN AUTH=token: read-write token; generated if unset (printed once)
@@ -114,19 +113,8 @@ if ! az group show -n "$RESOURCE_GROUP" >/dev/null 2>&1; then
   az group create -n "$RESOURCE_GROUP" -l "$LOCATION" -o none
 fi
 RG_ID=$(az group show -n "$RESOURCE_GROUP" --query id -o tsv)
-if [ -n "${IMAGE:-}" ]; then
-  ACR_NAME=
-  echo "using image $IMAGE"
-else
-  ACR_NAME=${ACR_NAME:-acr${NAME//[^a-z0-9]/}$(printf %s "$RG_ID" | sha256sum | cut -c1-6)}
-  if ! az acr show -n "$ACR_NAME" -g "$RESOURCE_GROUP" >/dev/null 2>&1; then
-    echo "creating registry $ACR_NAME"
-    az acr create -n "$ACR_NAME" -g "$RESOURCE_GROUP" --sku Basic -o none
-  fi
-  IMAGE="$ACR_NAME.azurecr.io/sqliteless:$TAG"
-  echo "building $IMAGE"
-  az acr build -r "$ACR_NAME" -t "sqliteless:$TAG" -f image/Dockerfile . -o none
-fi
+IMAGE=${IMAGE:-ghcr.io/nquandt/sqliteless:sha-$(git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)}
+echo "using image $IMAGE"
 
 GENERATED=
 AUTH_PARAMS=(auth="$AUTH")
@@ -154,7 +142,7 @@ AUTH_PARAMS+=(explorer="$EXPLORER")
 echo "deploying"
 URL=$(az deployment group create -g "$RESOURCE_GROUP" -n "sqliteless-$TAG" \
   -f deploy/azure/main.bicep \
-  -p name="$NAME" databaseName="$DATABASE_NAME" image="$IMAGE" acrName="$ACR_NAME" \
+  -p name="$NAME" databaseName="$DATABASE_NAME" image="$IMAGE" \
      size="$SIZE" maxDatabaseSize="$MAX_DB_SIZE" minReplicas="$MIN_REPLICAS" "${AUTH_PARAMS[@]}" \
   --query properties.outputs.url.value -o tsv)
 

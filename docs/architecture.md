@@ -61,7 +61,6 @@ flowchart TB
   client["Caller"] -->|HTTPS| ingress
 
   subgraph rg["Resource group"]
-    acr["Container Registry<br/>sqliteless image"]
     id["Managed identity id-&lt;name&gt;"]
     logs["Log Analytics"]
     subgraph st["Storage account (shared keys off)"]
@@ -80,7 +79,6 @@ flowchart TB
   main <--> disk
   main -->|"Blob Data Contributor"| cont
   id -.-> main
-  acr -->|"AcrPull via identity"| caapp
   caapp -.-> logs
 ```
 
