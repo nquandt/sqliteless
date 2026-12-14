@@ -36,7 +36,9 @@ Azure Container Apps (Consumption plan + Blob).
   - while running it keeps the lease and streams changes to Blob (Litestream,
     about once a second);
   - on stop it fences writes, syncs, stops the server, and hands the lease to
-    the next replica.
+    the next replica. When another replica breaks the lease, it does the
+    same and then exits (code 0): see
+    [when warden exits](#when-warden-exits).
   - The same steps can run as an init container and a sidecar instead
     (`sqlite-init` / `sqlite-run`, see [Configuration](#configuration)).
 - **One writer.** The blob lease is the lock: max one replica, and a new
@@ -226,10 +228,34 @@ them:
 | `WARDEN_SYNC_INTERVAL` | `1s` | how often changes are uploaded to Blob: the most a hard crash can lose (handovers lose nothing); see [durability](docs/setup.md#durability-the-upload-interval-and-what-it-costs) |
 | `WARDEN_DRAIN_WAIT` | `50s` | how long a stop waits for the hand-over |
 | `WARDEN_LEASE_TTL` / `WARDEN_LEASE_RENEW` | `15s` / `2s` | blob lease timing |
-| `WARDEN_HEALTH_ADDR` | `:7790` | `/health` (liveness), `/ready` (serving and writable), `/status` (size, disk, memory) |
+| `WARDEN_HEALTH_ADDR` | `:7790` | `/health` (200 only while this replica is the writer; 503 with `state` and `reason` once it hands over or loses the lease), `/ready` (serving and writable), `/status` (size, disk, memory) |
 | `SQLITELESS_MAX_DB_SIZE` | | database size cap, e.g. `512Mi`: past it, writes that add data fail with "database or disk is full"; warnings from 80% (the Azure template sets it per size) |
 | `SQLITELESS_MEMORY_LIMIT` | the container's (cgroup) | sizes quicSQL's result, request and export caps and SQLite's heap limit |
 | `WARDEN_MEMORY_RESTART_PERCENT` | `90` | hand over and exit (the platform restarts the container) when memory stays above this share of the limit for 3 s; `0` turns it off |
+| `WARDEN_EXIT_AFTER_HANDOVER` | `true` | after another replica breaks the lease: hand over, then exit with code 0 instead of waiting for a stop signal with writes fenced; after a lost lease, exit with an error. `false`: stay up (reads only) until stopped |
+
+### When warden exits
+
+A replica is the writer only while it holds the lease. When another replica
+breaks it (a rollout, or a stale replica that restarted), warden closes the
+write gate, does the final sync, records the hand-over, releases the lease
+and then exits with code 0: the other replica owns the database now, and the
+platform decides whether to start a replacement. A lost lease (no hand-over
+possible) exits with an error. From the first step of the hand-over warden's
+`/health` and `/ready` answer 503, with the reason in `/health`'s body.
+
+- `warden serve`: the gateway and quicSQL are warden's children; warden stops
+  them before it exits, so the container exits with it.
+- `warden sqlite-run` beside your app (one container, a shell entrypoint):
+  **stop the app and exit the container when warden exits**, with warden's
+  exit code. The gate (a child process) keeps the write lock after warden
+  exits until the app has closed the database, so the app cannot commit a
+  write that nobody replicates, but every write fails until the app is gone.
+  Have the app's health check fail too: ask warden's `/ready` (or `/health`)
+  on `127.0.0.1`.
+- Separate sidecar containers: warden's container exits. Make the app
+  container fail its health check too (it asks warden's `/ready`), so the
+  platform replaces the replica rather than keeping an app with no writer.
 
 ## Repository
 
