@@ -51,9 +51,23 @@ AUTH=entra EXPLORER=true RESOURCE_GROUP=rg-sqliteless LOCATION=eastus ./deploy/a
 RESOURCE_GROUP=rg-sqliteless ./examples/kanban/deploy-azure.sh
 ```
 
-The script builds the image in the same registry, creates a managed identity
-`id-kanban`, gives it `Database.Write` on the database, and runs the board as
-`ca-kanban` (0.25 vCPU, scale 0 to 3 replicas) with:
+The script builds the image with `docker buildx` and pushes it to GitHub
+Container Registry as `ghcr.io/nquandt/kanban:<tag>` (set `GHCR_OWNER` to use
+another owner). Log in first with a token that can push packages:
+
+```bash
+echo "$GHCR_TOKEN" | docker login ghcr.io -u <github-user> --password-stdin
+```
+
+Container Apps pulls the image without credentials, so make the `kanban`
+package public (Package settings > Change visibility). No Azure Container
+Registry is created. If `ca-kanban` already exists from an older version of the
+script, the script removes its `azurecr.io` registry entry; the registry itself
+is left alone.
+
+The script creates a managed identity `id-kanban`, gives it `Database.Write`
+on the database, and runs the board as `ca-kanban` (0.25 vCPU, scale 0 to 3
+replicas) with:
 
 ```
 DATABASE_URL=https://ca-sqliteless.<env>.<region>.azurecontainerapps.io/app/
