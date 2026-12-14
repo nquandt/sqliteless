@@ -404,6 +404,38 @@ curl -s -H "Authorization: Bearer $TOKEN" "https://<app>/_sqliteless/status"
 To be told without looking, add a Log Analytics alert on
 `Log_s has "limits:"`.
 
+### Transaction and session limits
+
+The database has one writer. A client that opens a write transaction and then
+waits (a slow app, a network round trip per statement) blocks every other
+writer until it commits, or until quicSQL rolls it back. These settings bound
+that, and how many clients one replica serves:
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `SQLITELESS_TX_IDLE_TIMEOUT` | `30s` | A transaction idle this long between requests is rolled back. The client's next request on it fails with `invalid or expired baton` (400). |
+| `SQLITELESS_MAX_TX_LIFETIME` | `5m` | A stream, and its transaction, ends this long after it opened, even while busy. Rolled back the same way. |
+| `SQLITELESS_STATEMENT_TIMEOUT` | `30s` | A request that runs longer is stopped with the error `statement timed out`. |
+| `SQLITELESS_MAX_SESSIONS` | `64` | Open streams (Hrana sessions) on the database. Past it, a new stream gets `too many open sessions` (503). Raise it for an app with many replicas or a large pool. |
+| `SQLITELESS_MAX_CONCURRENT_REQUESTS` | no cap | Requests in flight on the database. Past it, a new request gets `database busy: too many concurrent requests` (503). |
+
+Durations are Go durations (`500ms`, `10s`, `2m`); the two counts are whole
+numbers. Each must be above zero. A bad value stops warden at start with a
+message that names the variable. Unset, quicSQL's default applies.
+
+For an app with interactive write transactions, a short idle time and lifetime
+keep one slow caller from blocking the others:
+
+```bash
+az containerapp update -g rg-myapp -n myapp \
+  --set-env-vars SQLITELESS_TX_IDLE_TIMEOUT=5s SQLITELESS_MAX_TX_LIFETIME=30s
+```
+
+With `SQLITELESS_QUICSQL_CONFIG`, warden does not write the quicSQL config, so
+these settings are not used (a bad value still stops the start). Set
+`tx_idle_timeout`, `max_tx_lifetime`, `statement_timeout`,
+`max_sessions_per_db` and `max_concurrent_per_db` under `limits:` in your file.
+
 ### Durability: the upload interval, and what it costs
 
 **How writes reach Blob.** A write is acknowledged as soon as SQLite commits

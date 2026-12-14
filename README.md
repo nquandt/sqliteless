@@ -208,6 +208,17 @@ Client notes:
 | `SQLITELESS_EXPLORER` | | `true` serves the explorer at `/_explorer/` |
 | `SQLITELESS_LISTEN` | `0.0.0.0:7775` | listen address |
 | `SQLITELESS_QUICSQL_CONFIG` | | use your own quicSQL config file instead |
+| `SQLITELESS_TX_IDLE_TIMEOUT` | `30s` | an open transaction idle this long is rolled back |
+| `SQLITELESS_MAX_TX_LIFETIME` | `5m` | a stream (and its transaction) ends this long after it opened, busy or not |
+| `SQLITELESS_STATEMENT_TIMEOUT` | `30s` | a request running longer fails with "statement timed out" |
+| `SQLITELESS_MAX_SESSIONS` | `64` | open streams (Hrana sessions) for the database; past it, a new one gets 503 |
+| `SQLITELESS_MAX_CONCURRENT_REQUESTS` | no cap | requests in flight for the database; past it, a new one gets 503 |
+
+The last five are durations (`500ms`, `30s`, `2m`) or whole numbers, above
+zero; a bad value stops the start. See
+[transaction and session limits](docs/setup.md#transaction-and-session-limits).
+With `SQLITELESS_QUICSQL_CONFIG` they are checked but not used: set the same
+limits in your file.
 
 Storage and durability. With `AZURE_STORAGE_ACCOUNT` (or
 `AZURE_STORAGE_CONNECTION_STRING`) set, `warden serve` runs the whole replica:
