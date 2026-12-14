@@ -59,9 +59,10 @@ type Config struct {
 	Log         *slog.Logger
 
 	// Limits, for /status, warnings, and the memory watchdog.
-	MaxDBBytes      int64   // the database's size cap (0: none)
-	MemoryLimit     int64   // the container's memory limit (0: none known)
-	MemoryRestartAt float64 // hand over and exit when memory stays above this share of the limit (0: never)
+	MaxDBBytes      int64         // the database's size cap (0: none)
+	MemoryLimit     int64         // the container's memory limit (0: none known)
+	MemoryRestartAt float64       // hand over and exit when memory stays above this share of the limit (0: never)
+	MonitorInterval time.Duration // how often the limits are checked (0: 15 s)
 }
 
 func (c Config) leaseIDPath() string {
@@ -369,6 +370,52 @@ func (g *gate) release(timeout time.Duration) {
 	}
 }
 
+// errDBClosed is the monitor's size check once the store is closing.
+var errDBClosed = errors.New("database closed")
+
+// startMonitor runs the limits monitor, which reads the database's size
+// through Litestream's *sql.DB. stop ends the monitor's goroutine, waits for
+// it, and turns any later size check into errDBClosed (the monitor then falls
+// back to the file's size). Call stop before the store closes db: Litestream's
+// Close sets the DB's *sql.DB to nil, and a check after that would panic. stop
+// may be called more than once.
+func startMonitor(c Config, db *litestream.DB) (*monitor, func()) {
+	var (
+		mu     sync.RWMutex
+		closed bool
+	)
+	mon := newMonitor(c)
+	mon.size = func() (int64, error) {
+		mu.RLock()
+		defer mu.RUnlock()
+		if closed {
+			return 0, errDBClosed
+		}
+		sdb := db.SQLDB()
+		if sdb == nil {
+			return 0, errDBClosed
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		var n int64
+		err := sdb.QueryRowContext(ctx, "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()").Scan(&n)
+		return n, err
+	}
+	quit, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		mon.run(quit)
+	}()
+	stop := sync.OnceFunc(func() {
+		close(quit)
+		<-done
+		mu.Lock() // waits for a size check in flight
+		closed = true
+		mu.Unlock()
+	})
+	return mon, stop
+}
+
 // Run keeps the lease and replicates until ctx ends or the lease is broken,
 // then hands over. It is the sidecar, or part of warden serve.
 func Run(ctx context.Context, c Config) error {
@@ -407,17 +454,8 @@ func Run(ctx context.Context, c Config) error {
 	setState := func(s string) { mu.Lock(); state = s; mu.Unlock() }
 	getState := func() string { mu.Lock(); defer mu.Unlock(); return state }
 
-	mon := newMonitor(c)
-	mon.size = func() (int64, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		var n int64
-		err := db.SQLDB().QueryRowContext(ctx, "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()").Scan(&n)
-		return n, err
-	}
-	monStop := make(chan struct{})
-	defer close(monStop)
-	go mon.run(monStop)
+	mon, stopMon := startMonitor(c, db)
+	defer stopMon()
 
 	if c.HealthAddr != "" {
 		mux := http.NewServeMux()
@@ -478,6 +516,10 @@ func Run(ctx context.Context, c Config) error {
 		if dl, ok := cctx.Deadline(); ok {
 			store.SetShutdownSyncTimeout(time.Until(dl))
 		}
+		// The monitor reads through the DB's *sql.DB, which Close sets to nil:
+		// stop it first, or its next check dereferences nil and warden exits 2
+		// after a clean handover.
+		stopMon()
 		closeErr := store.Close(cctx)
 		local, _ := db.Pos()
 		replicated := db.Replica.Pos()
