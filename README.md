@@ -188,7 +188,11 @@ Unit tests and throwaway agent work can skip the server entirely and use
 Client notes:
 
 - The first request after an idle period waits for the cold start (a few
-  seconds); set client timeouts to 30 s or more and retry on 502/503.
+  seconds); set client timeouts to 30 s or more and retry on 502/503. During a
+  rollout, writes are refused at once with 503 and `Retry-After`; see
+  [during a handover](docs/setup.md#during-a-handover).
+- Use `execute` or `batch`, not `executeMultiple`: quicSQL hides the SQLite
+  error of an `executeMultiple` as `internal error`.
 - Several app replicas can share one database: they all talk to the single
   sqliteless replica.
 - Keep transactions short. The writer is one SQLite connection; interactive
