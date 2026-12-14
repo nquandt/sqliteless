@@ -309,8 +309,8 @@ def query(sql, *args):
 
 - **Timeouts and retries.** The first request after idle waits for a cold
   start (a few seconds, longer for big databases). Use a 30 s timeout and
-  retry `502`/`503`/connection errors with backoff; during a rollout
-  hand-over, writes pause for up to a few seconds.
+  retry `502`/`503`/connection errors with backoff. During a rollout
+  hand-over, writes are refused with `503` at once (see below).
 - **Short transactions.** There is one writer connection. Prefer single
   statements or `batch`; avoid holding interactive transactions across
   network calls.
@@ -319,6 +319,68 @@ def query(sql, *args):
 - **Migrations.** Run them from your app's startup or a job, as for any SQLite
   database (`create table if not exists`, or your migration tool over the
   libSQL client).
+
+### During a handover
+
+When a replica stops or hands over (rollout, scale to zero, restart), it
+closes its write fence first. From that moment:
+
+- A new write gets `503` with `Retry-After: 2` at once. It was not run, so it
+  is safe to send again. `@libsql/client` reports it as `SERVER_ERROR`
+  ("Server returned HTTP status 503"). The JSON API body is
+  `{"error":{"message":"this replica is handing over: ..."}}`.
+- Reads still work until the replica stops.
+- A transaction that is already open can still run its statements and
+  commit. Requests on an open Hrana stream (with a baton) pass the fence.
+- A write that was already running finishes normally.
+
+Then the replica stops, and for a moment connections fail (reset or
+refused) until ingress sends traffic to the new replica. Retry both with
+backoff: wait about `Retry-After`, then 1, 2, 4 s, up to 30 s in total.
+A write that failed with a reset may or may not have committed; make
+retried writes idempotent (`insert ... on conflict do nothing`, a client-made
+id) where that matters.
+
+What counts as a write: any statement that is not `SELECT`, `VALUES`,
+`EXPLAIN`, `WITH ... SELECT`, a `PRAGMA` with no value, or `BEGIN`
+(deferred), `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`. So
+`BEGIN IMMEDIATE` (`transaction("write")`) is refused too.
+
+Limits: the fence only knows streams by their baton. A client that keeps a
+Hrana stream open without a transaction (not `@libsql/client`, which only
+keeps one open for `transaction()`) passes the fence, and its write waits
+until the replica stops, as before. In the sidecar layout the gateway sees
+the stop only when its own container gets SIGTERM.
+
+### SQLite errors: use `execute` and `batch`, not `executeMultiple`
+
+`execute` and `batch` return SQLite's message and code (for example
+`SQLITE_ERROR`, "duplicate column name: b"). `executeMultiple` (a Hrana
+`sequence`) does not: quicSQL hides its errors as `internal error`, with no
+code. It works when nothing fails, but the app cannot tell a harmless repeat
+from a real failure.
+
+A schema setup that runs on every start, written so it can run again:
+
+```js
+// Tables and indexes: one batch, all or nothing.
+await db.batch([
+  `create table if not exists notes (id integer primary key, body text not null)`,
+  `create index if not exists notes_body on notes(body)`,
+], "write");
+
+// Added columns: one execute each, ignoring only the repeat.
+for (const sql of [`alter table notes add column done integer not null default 0`]) {
+  try {
+    await db.execute(sql);
+  } catch (e) {
+    if (!/duplicate column name/.test(e.message)) throw e;
+  }
+}
+```
+
+`harness/run.sh sqlite errors` checks that `execute` and `batch` keep
+returning the real error.
 
 ## 6. Operate it
 

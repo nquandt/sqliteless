@@ -88,6 +88,12 @@ type Config struct {
 	// WARDEN_EXIT_AFTER_HANDOVER, default true.
 	ExitAfterHandover bool
 
+	// Fence, when set, is called the moment a handover starts (and when the
+	// lease is lost), before the write gate closes. warden serve uses it to
+	// refuse new writes at its gateway at once, instead of letting them wait
+	// behind the gate.
+	Fence func()
+
 	// Test seams: the lease and the replica, in place of Azure Blob.
 	testLease   func(id string) (leaseOps, error)
 	testReplica litestream.ReplicaClient
@@ -622,6 +628,9 @@ func Run(ctx context.Context, c Config) error {
 	handOver := func(reason string) error {
 		t0 := time.Now()
 		setState("draining:"+reason, "handing over ("+reason+"): the write gate is closing")
+		if c.Fence != nil {
+			c.Fence()
+		}
 		budget := c.DrainWait - 5*time.Second
 		if budget < 15*time.Second {
 			budget = 15 * time.Second
@@ -719,6 +728,9 @@ func Run(ctx context.Context, c Config) error {
 		case lease.Lost:
 			// Someone else may already be writing: no final sync, stop at once.
 			setState("lost", "lease lost: another replica may be writing")
+			if c.Fence != nil {
+				c.Fence()
+			}
 			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = g.Close(cctx)
 			cancel()

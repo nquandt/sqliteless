@@ -51,6 +51,8 @@ LAYOUT=sidecar ./run.sh sqlite rollout              # three-container layout
 RES_MAIN="--cpus 0.25 --memory 512m" ./run.sh sqlite rollout   # replica size
 Q_TIMEOUT=180 ./run.sh sqlite coldstart 1000        # slow seeding at small sizes
 ./run.sh pg rollout
+./run.sh sqlite failfast   # writes during a stop: refused at once with 503
+./run.sh sqlite errors     # SQLite errors reach @libsql/client (execute, batch)
 ```
 
 Results append to `results/<track>.jsonl`; container logs go to `results/logs/`.
@@ -80,6 +82,15 @@ containers trust it through `SSL_CERT_DIR`.
   `warden restore` to each point: by time into a new prefix that a new
   replica starts from, by TXID into a file served on its own. Both copies must
   have A and not B; the live replica must still be the writer and have both.
+- **failfast** (SQLite, single container): a write every 10 ms (not waiting
+  for earlier answers) and an interactive transaction open on A, then A gets
+  SIGTERM. Each write sent from 200 ms after the stop gets 503 within 1 s (a
+  raw request shows `Retry-After`), the transaction commits, and B (restored)
+  has every acknowledged write and the transaction's rows.
+- **errors** (SQLite): `execute` and `batch` pass the SQLite message and code
+  (`duplicate column name`, `already exists`, `SQLITE_CONSTRAINT_UNIQUE`) to
+  `@libsql/client`. `executeMultiple` is only reported: quicSQL hides its
+  errors as `internal error`.
 - **coldstart MB**: seed MB of incompressible rows, stop A cleanly, time B's
   init (lease + restore) and time to first query.
 

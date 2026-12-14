@@ -201,7 +201,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, map[string]any{"mode": g.mode()})
 			return
 		}
-		g.proxy(w, r)
+		g.forward(w, r)
 		return
 	}
 
@@ -233,7 +233,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r = r.Clone(r.Context())
 	r.Header.Set("Authorization", "Bearer "+internal)
-	g.proxy(w, r)
+	g.forward(w, r)
 }
 
 // tokenOK reports whether the request carries the read-write or read-only token.
@@ -389,6 +389,9 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	}
 	public := o.Listen
 	o.Listen = o.internalListen()
+	if o.Fence == nil {
+		o.Fence = &Fence{}
+	}
 
 	g := NewGateway(context.WithoutCancel(ctx), o, &url.URL{Scheme: "http", Host: o.Listen}, log)
 	if o.Entra != nil {
@@ -431,6 +434,9 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	select {
 	case err = <-exited:
 	case <-ctx.Done():
+		// Refuse new writes at once: quicSQL's shutdown drain would hold them
+		// for seconds and then reset the connection.
+		o.Fence.Close(time.Second)
 		_ = cmd.Process.Signal(syscall.SIGTERM)
 		err = <-exited
 	}
