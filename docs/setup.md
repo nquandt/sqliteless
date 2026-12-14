@@ -423,6 +423,11 @@ Durations are Go durations (`500ms`, `10s`, `2m`); the two counts are whole
 numbers. Each must be above zero. A bad value stops warden at start with a
 message that names the variable. Unset, quicSQL's default applies.
 
+quicSQL looks for idle and expired transactions every 15 s (a fixed interval).
+So a transaction can hold the writer for up to 15 s past its idle time or
+lifetime before it is rolled back. A setting below 15 s still bounds the wait,
+but not to the exact value.
+
 For an app with interactive write transactions, a short idle time and lifetime
 keep one slow caller from blocking the others:
 
