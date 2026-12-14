@@ -39,6 +39,9 @@ Azure Container Apps (Consumption plan + Blob).
     the next replica. When another replica breaks the lease, it does the
     same and then exits (code 0): see
     [when warden exits](#when-warden-exits).
+  - `warden restore` writes the database as of an earlier time or TXID to a
+    new file (and optionally a new blob prefix), without touching the live
+    one: see [restore to a point in time](docs/setup.md#restore-to-a-point-in-time).
   - The same steps can run as an init container and a sidecar instead
     (`sqlite-init` / `sqlite-run`, see [Configuration](#configuration)).
 - **One writer.** The blob lease is the lock: max one replica, and a new
@@ -226,6 +229,8 @@ them:
 | `WARDEN_PREFIX` | `db/default/app` | blob prefix for this database |
 | `WARDEN_DB` | `/data/app.db` | local database path |
 | `WARDEN_SYNC_INTERVAL` | `1s` | how often changes are uploaded to Blob: the most a hard crash can lose (handovers lose nothing); see [durability](docs/setup.md#durability-the-upload-interval-and-what-it-costs) |
+| `SQLITELESS_SNAPSHOT_RETENTION` | `24h` | how long the restore history in Blob is kept: a restore reaches back at least this minus `SQLITELESS_SNAPSHOT_INTERVAL`; see [restore to a point in time](docs/setup.md#restore-to-a-point-in-time) |
+| `SQLITELESS_SNAPSHOT_INTERVAL` | `24h` | how often a full snapshot is written to Blob (`24h`: the first check after 00:00 UTC) |
 | `WARDEN_DRAIN_WAIT` | `50s` | how long a stop waits for the hand-over |
 | `WARDEN_LEASE_TTL` / `WARDEN_LEASE_RENEW` | `15s` / `2s` | blob lease timing |
 | `WARDEN_HEALTH_ADDR` | `:7790` | `/health` (200 only while this replica is the writer; 503 with `state` and `reason` once it hands over or loses the lease), `/ready` (serving and writable), `/status` (size, disk, memory) |

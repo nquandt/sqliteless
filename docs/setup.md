@@ -341,8 +341,10 @@ curl -s -H "Authorization: Bearer $TOKEN" "${URL}backup" -o app-$(date +%F).db
 ```
 
 The server makes a consistent copy in its temp directory first, so it needs
-free disk about the size of the database. Turn on blob soft delete or
-versioning on the storage account to protect against deleting the container.
+free disk about the size of the database. To go back to an earlier state, see
+[restore to a point in time](#restore-to-a-point-in-time). Turn on blob soft
+delete or versioning on the storage account to protect against deleting the
+container.
 
 **Logs.** Logs go to the Log Analytics workspace `log-<name>`:
 
@@ -403,6 +405,106 @@ curl -s -H "Authorization: Bearer $TOKEN" "https://<app>/_sqliteless/status"
 
 To be told without looking, add a Log Analytics alert on
 `Log_s has "limits:"`.
+
+### Restore to a point in time
+
+`warden restore` writes the database as it was at an earlier time or TXID into
+a new file. It reads the live database's history in Blob and nothing else: it
+takes no lease, writes nothing under the live prefix, and refuses to overwrite
+an existing file. The live replica keeps serving. It uses the same storage
+settings as `warden serve` (`AZURE_*`, `WARDEN_CONTAINER`, `WARDEN_PREFIX`).
+
+```text
+warden restore --list
+warden restore -o <new file> [--timestamp <RFC 3339 time> | --txid <hex TXID>] [--to-prefix <new prefix>]
+```
+
+- `--timestamp`: the last state committed before that time, e.g.
+  `2026-12-14T09:30:00Z`.
+- `--txid`: the state right after that Litestream transaction. TXIDs are
+  hex, as `--list`, `/health` (`replica_txid`) and the logs print them. One
+  TXID covers every commit of one upload (`WARDEN_SYNC_INTERVAL`), not one
+  SQLite transaction.
+- Neither: the latest state.
+- `--to-prefix`: also write the copy to a new, empty blob prefix in the same
+  container, so an instance can start from it. It refuses a prefix that holds
+  a database.
+- `--list` prints the history: files per level, snapshots, and the earliest
+  and latest restorable state.
+
+The copy gets a quick integrity check. It needs free disk about the size of
+the database where it is written.
+
+**In Azure.** Shared-key access is off on the storage account, so run it in
+the app's container, which has the managed identity and the settings:
+
+```bash
+az containerapp exec -n ca-sqliteless -g rg-sqliteless --container sqlite \
+  --command "warden restore --list"
+az containerapp exec -n ca-sqliteless -g rg-sqliteless --container sqlite \
+  --command "warden restore -o /data/restore.db --timestamp 2026-12-14T09:30:00Z --to-prefix db/sqliteless/app-r1"
+```
+
+The live database is at `db/<name>/<databaseName>` (`db/sqliteless/app` by
+default). The file in `/data` goes away with the replica; the new prefix stays.
+
+**Locally, or with a key.** The image's entrypoint is `warden`, so:
+
+```bash
+docker run --rm -v "$PWD:/out" -e AZURE_STORAGE_CONNECTION_STRING \
+  -e WARDEN_PREFIX=db/sqliteless/app ghcr.io/nquandt/sqliteless:latest \
+  restore -o /out/restore.db --timestamp 2026-12-14T09:30:00Z
+```
+
+With `docker compose` (Azurite):
+`docker compose run --rm -v "$PWD:/out" sqlite restore -o /out/restore.db --timestamp <time>`.
+
+**Look at the copy.** Without storage settings `warden serve` only serves the
+file, with no lease and no Blob:
+
+```bash
+docker run --rm -p 7775:7775 -v "$PWD:/data" -e WARDEN_DB=/data/restore.db \
+  -e SQLITELESS_OPEN=true ghcr.io/nquandt/sqliteless:latest
+```
+
+**Start an instance from the copy.** Restore with `--to-prefix`, then deploy
+with that prefix. The new replica restores the copy and replicates from there
+on; the old prefix is left as it was.
+
+```bash
+DATABASE_PREFIX=db/sqliteless/app-r1 RESOURCE_GROUP=rg-sqliteless ./deploy/azure/deploy.sh
+```
+
+Keep `DATABASE_PREFIX` set on later deploys, or they go back to the old
+prefix. Writes the old revision takes during the switch stay in the old
+prefix. Elsewhere, set `WARDEN_PREFIX` to the new prefix.
+
+**How far back.** Litestream keeps, under `<prefix>/ltx`:
+
+- a full snapshot every `SQLITELESS_SNAPSHOT_INTERVAL` (default `24h`). With
+  `24h` it is taken at the first check after 00:00 UTC, or when a replica
+  starts if there is none since then, and only if the database changed;
+- the changes, merged into 30-second, 5-minute and hourly files. The
+  per-transaction files are kept for about a minute after they are merged
+  (`WARDEN_L0_RETENTION`, `1m`).
+
+Each time a snapshot is due (and each time a replica starts), snapshots older
+than `SQLITELESS_SNAPSHOT_RETENTION` (default `24h`) are deleted, except the
+newest, and so are the change files before them. A restore needs a snapshot
+at or before its target, so it reaches back to the oldest snapshot left.
+With the defaults that is between a few minutes and 24 hours: just after the
+daily snapshot the previous one is deleted. `warden restore --list` shows the
+current earliest point.
+
+To keep at least N of history, set `SQLITELESS_SNAPSHOT_RETENTION` to N plus
+the snapshot interval: `192h` keeps at least 7 days (`HISTORY_RETENTION=192h`
+with `deploy.sh`). Blob then holds a snapshot a day and all the changes in
+that time, a few times over (once per merge level).
+
+Precision: within the last minute or so, any transaction. Before that, the
+30-second files: a `--timestamp` restore gives the state at the last
+30-second boundary before the time, and a `--txid` that falls inside a
+30-second file fails with the nearest TXIDs it can restore.
 
 ### Durability: the upload interval, and what it costs
 

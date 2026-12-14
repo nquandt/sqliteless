@@ -72,6 +72,13 @@ curl -s -H "Authorization: Bearer $DATABASE_TOKEN" "${DATABASE_URL}query" -d '{"
 | `SIZE=small` | 0.5 vCPU / 1 GiB, database cap 1 GiB (default `xsmall`: 0.25 / 0.5 GiB, 512 MiB) |
 | `MIN_REPLICAS=1` | always warm, no cold start, billed all the time |
 | `AUTH=entra` | Microsoft Entra ID tokens and app roles instead of a shared token; apps use their managed identity (`WRITERS=<client id>`). See docs/setup.md, section 4 |
+| `HISTORY_RETENTION=192h` | how long Blob keeps the restore history (default `24h`, which reaches back as little as a few minutes); a restore reaches back this minus 24 h |
+| `DATABASE_PREFIX=db/<name>/app-r1` | start from a copy made with `warden restore --to-prefix`; keep it set on later deploys |
+
+To go back to an earlier state (a bad write or migration), use
+`warden restore` in the app's container; it never touches the live database.
+See "Restore to a point in time" in docs/setup.md, section 6. `GET <url>backup`
+gives a copy of the current state only.
 
 To update sqliteless later, re-run with a pinned image tag (for example
 `IMAGE=ghcr.io/nquandt/sqliteless:sha-1a2b3c4`): re-running with the same

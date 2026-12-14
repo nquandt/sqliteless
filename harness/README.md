@@ -76,6 +76,10 @@ containers trust it through `SSL_CERT_DIR`.
   (15 s), restores, serves. Lost acknowledged writes = the durability window.
 - **chain**: A writes, stops; B restores and writes more, stops; C restores
   and must have everything (checks that a restored replica keeps replicating).
+- **pitr** (SQLite only): write A, note the time and the TXID, write B, then
+  `warden restore` to each point: by time into a new prefix that a new
+  replica starts from, by TXID into a file served on its own. Both copies must
+  have A and not B; the live replica must still be the writer and have both.
 - **coldstart MB**: seed MB of incompressible rows, stop A cleanly, time B's
   init (lease + restore) and time to first query.
 

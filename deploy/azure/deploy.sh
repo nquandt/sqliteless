@@ -27,6 +27,9 @@
 #   SIZE             xsmall | small | medium | large (default: xsmall)
 #   MAX_DB_SIZE      database size cap, e.g. 2Gi (default: the size's, 512Mi at xsmall)
 #   MIN_REPLICAS     0 (scale to zero, default) or 1
+#   DATABASE_PREFIX  blob prefix of the database (default: db/<NAME>/<DATABASE_NAME>);
+#                    set it to start from a `warden restore --to-prefix` copy
+#   HISTORY_RETENTION how long restore history is kept in Blob, e.g. 192h (default: 24h)
 #
 # Needs: az (logged in), git, openssl. AUTH=entra without ENTRA_CLIENT_ID also
 # needs permission to create app registrations in Entra ID. Re-running deploys a new revision; the
@@ -40,6 +43,8 @@ DATABASE_NAME=${DATABASE_NAME:-app}
 SIZE=${SIZE:-xsmall}
 MAX_DB_SIZE=${MAX_DB_SIZE:-}
 MIN_REPLICAS=${MIN_REPLICAS:-0}
+DATABASE_PREFIX=${DATABASE_PREFIX:-}
+HISTORY_RETENTION=${HISTORY_RETENTION:-}
 AUTH=${AUTH:-token}
 EXPLORER=${EXPLORER:-false}
 WRITERS=${WRITERS:-${CALLERS:-}}
@@ -144,6 +149,7 @@ URL=$(az deployment group create -g "$RESOURCE_GROUP" -n "sqliteless-$TAG" \
   -f deploy/azure/main.bicep \
   -p name="$NAME" databaseName="$DATABASE_NAME" image="$IMAGE" \
      size="$SIZE" maxDatabaseSize="$MAX_DB_SIZE" minReplicas="$MIN_REPLICAS" "${AUTH_PARAMS[@]}" \
+     databasePrefix="$DATABASE_PREFIX" historyRetention="$HISTORY_RETENTION" \
   --query properties.outputs.url.value -o tsv)
 
 if [ "$AUTH" = entra ]; then
