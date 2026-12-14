@@ -67,6 +67,14 @@ param size string = 'xsmall'
 start at 80%. Empty: the size's default (xsmall 512Mi, small 1Gi, medium 2Gi, large 4Gi).''')
 param maxDatabaseSize string = ''
 
+@description('''Blob prefix of the database. Empty: db/<name>/<databaseName>. Set it to start
+from a copy made with `warden restore --to-prefix` (docs/setup.md, restore to a point in time).''')
+param databasePrefix string = ''
+
+@description('''How long restore history is kept in Blob (SQLITELESS_SNAPSHOT_RETENTION), e.g. 192h.
+Empty: 24h. A restore reaches back at least this minus 24h; see docs/setup.md.''')
+param historyRetention string = ''
+
 @description('0 scales to zero when idle (cold start = restore from Blob). 1 keeps one replica warm.')
 @allowed([0, 1])
 param minReplicas int = 0
@@ -184,10 +192,11 @@ var storageEnv = [
   { name: 'AZURE_BLOB_ENDPOINT', value: storage.properties.primaryEndpoints.blob }
   { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
   { name: 'WARDEN_CONTAINER', value: blobContainer }
-  { name: 'WARDEN_PREFIX', value: 'db/${name}/${databaseName}' }
+  { name: 'WARDEN_PREFIX', value: empty(databasePrefix) ? 'db/${name}/${databaseName}' : databasePrefix }
   { name: 'WARDEN_DB', value: dbPath }
   // Hold the write gate for the app to exit, within the grace period below.
   { name: 'WARDEN_DRAIN_WAIT', value: '45s' }
+  { name: 'SQLITELESS_SNAPSHOT_RETENTION', value: empty(historyRetention) ? '24h' : historyRetention }
 ]
 
 var useTokens = auth == 'token'

@@ -125,6 +125,9 @@ snapshot. Result: 3.5-4.7 s at 1 GB with 1x disk
   endpoint. libSQL's own server (sqld) has its own storage layer whose backup
   ("bottomless") targets S3, not Azure.
 
+Whether to keep quicSQL pinned, fork it, or build the server into `warden`:
+[notes/quicsql-dependency.md](notes/quicsql-dependency.md).
+
 ## Why Entra auth is in the container, with Easy Auth in front
 
 quicSQL's auth is static bearer tokens; it can't validate Entra ID tokens.

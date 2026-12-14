@@ -17,8 +17,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // Options describe the server.
@@ -43,9 +45,16 @@ type Options struct {
 	// fail with "database or disk is full" instead of the replica running out
 	// of disk. 0: no cap.
 	MaxDBBytes int64
+	// Tuning holds quicSQL's transaction, statement and concurrency limits
+	// (SQLITELESS_TX_IDLE_TIMEOUT and the rest; zero fields: quicSQL's defaults).
+	Tuning Tuning
 	// StatusURL is warden's /status, relayed at /_sqliteless/status
 	// (default http://127.0.0.1:7790/status).
 	StatusURL string
+	// Fence, when closed, makes the gateway refuse new writes with 503 (see
+	// fence.go). The tracker closes it when a handover starts. Nil: Run makes
+	// one, closed when Run is stopped.
+	Fence *Fence
 }
 
 // Limits are the quicSQL caps derived from MemoryLimit (zero: quicSQL defaults).
@@ -77,6 +86,70 @@ func LimitsFor(mem int64) Limits {
 		SQLiteHeap:      atLeast(mem/8, 32<<20),
 		GoMemLimit:      mem * 45 / 100,
 	}
+}
+
+// Tuning holds quicSQL limits an operator sets through the environment. A zero
+// field leaves the key out of the config, so quicSQL's default applies.
+type Tuning struct {
+	TxIdleTimeout    time.Duration // tx_idle_timeout: an open transaction idle this long is rolled back (quicSQL: 30s)
+	MaxTxLifetime    time.Duration // max_tx_lifetime: a Hrana stream (and its transaction) ends after this (quicSQL: 5m)
+	StatementTimeout time.Duration // statement_timeout: one request's execution (quicSQL: 30s)
+	MaxSessions      int           // max_sessions_per_db: open Hrana streams (quicSQL: 64)
+	MaxConcurrent    int           // max_concurrent_per_db: requests in flight (quicSQL: no cap)
+}
+
+// The environment variables TuningFromEnv reads.
+const (
+	EnvTxIdleTimeout    = "SQLITELESS_TX_IDLE_TIMEOUT"
+	EnvMaxTxLifetime    = "SQLITELESS_MAX_TX_LIFETIME"
+	EnvStatementTimeout = "SQLITELESS_STATEMENT_TIMEOUT"
+	EnvMaxSessions      = "SQLITELESS_MAX_SESSIONS"
+	EnvMaxConcurrent    = "SQLITELESS_MAX_CONCURRENT_REQUESTS"
+)
+
+// TuningFromEnv reads the quicSQL limits from getenv (os.Getenv). Durations
+// are Go durations (30s, 2m, 500ms); counts are whole numbers. Each must be
+// above zero; an unset variable keeps quicSQL's default.
+func TuningFromEnv(getenv func(string) string) (Tuning, error) {
+	var t Tuning
+	durs := []struct {
+		name string
+		dst  *time.Duration
+	}{
+		{EnvTxIdleTimeout, &t.TxIdleTimeout},
+		{EnvMaxTxLifetime, &t.MaxTxLifetime},
+		{EnvStatementTimeout, &t.StatementTimeout},
+	}
+	for _, d := range durs {
+		v := strings.TrimSpace(getenv(d.name))
+		if v == "" {
+			continue
+		}
+		n, err := time.ParseDuration(v)
+		if err != nil || n <= 0 {
+			return Tuning{}, fmt.Errorf("%s=%q: want a duration above zero, such as 30s or 2m", d.name, v)
+		}
+		*d.dst = n
+	}
+	ints := []struct {
+		name string
+		dst  *int
+	}{
+		{EnvMaxSessions, &t.MaxSessions},
+		{EnvMaxConcurrent, &t.MaxConcurrent},
+	}
+	for _, c := range ints {
+		v := strings.TrimSpace(getenv(c.name))
+		if v == "" {
+			continue
+		}
+		n, err := strconv.Atoi(v)
+		if err != nil || n <= 0 {
+			return Tuning{}, fmt.Errorf("%s=%q: want a whole number above zero", c.name, v)
+		}
+		*c.dst = n
+	}
+	return t, nil
 }
 
 // pageSize reads the page size from a SQLite file's header (4096 if unknown).
@@ -172,9 +245,36 @@ func Config(o Options) (string, error) {
 			b.WriteString("      - {principal: reader, level: read-only}\n")
 		}
 	}
+	var limits []string
 	if lim.MaxResultBytes > 0 {
-		fmt.Fprintf(&b, "limits:\n  max_result_bytes: %d\n  max_request_bytes: %d\n  max_export_bytes: %d\n",
-			lim.MaxResultBytes, lim.MaxRequestBytes, lim.MaxExportBytes)
+		limits = append(limits, fmt.Sprintf("max_result_bytes: %d", lim.MaxResultBytes),
+			fmt.Sprintf("max_request_bytes: %d", lim.MaxRequestBytes),
+			fmt.Sprintf("max_export_bytes: %d", lim.MaxExportBytes))
+	}
+	t := o.Tuning
+	for _, d := range []struct {
+		key string
+		v   time.Duration
+	}{
+		{"tx_idle_timeout", t.TxIdleTimeout},
+		{"max_tx_lifetime", t.MaxTxLifetime},
+		{"statement_timeout", t.StatementTimeout},
+	} {
+		if d.v > 0 {
+			limits = append(limits, fmt.Sprintf("%s: %s", d.key, d.v))
+		}
+	}
+	if t.MaxSessions > 0 {
+		limits = append(limits, fmt.Sprintf("max_sessions_per_db: %d", t.MaxSessions))
+	}
+	if t.MaxConcurrent > 0 {
+		limits = append(limits, fmt.Sprintf("max_concurrent_per_db: %d", t.MaxConcurrent))
+	}
+	if len(limits) > 0 {
+		b.WriteString("limits:\n")
+		for _, l := range limits {
+			fmt.Fprintf(&b, "  %s\n", l)
+		}
 	}
 	return b.String(), nil
 }

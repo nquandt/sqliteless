@@ -13,11 +13,18 @@ Rules for every client:
   exists ...`, or the project's migration tool pointed at the same URL.
 - **Retries**: retry connection errors and HTTP 502/503 with backoff, with a
   30 s request timeout. In Azure the first request after idle waits for a cold
-  start (a few seconds), and a rollout makes requests fail briefly.
+  start (a few seconds), and a rollout makes requests fail briefly: from the
+  start of a handover, writes get 503 with `Retry-After` at once (never run,
+  safe to resend), reads and open transactions still pass.
 - **Placeholders**: `?` with an args array. The JSON API takes positional
   arguments only; `@libsql/client` also takes named ones.
 - **Big results** are capped (`"truncated": true` in the JSON API): page with
   `limit`/`offset`.
+- **`@libsql/client`: use `execute` and `batch`, not `executeMultiple`.**
+  quicSQL hides the SQLite error of an `executeMultiple` (Hrana `sequence`) as
+  `internal error` with no code. `execute` and `batch` return the real message
+  and code, so a re-runnable schema setup can ignore "duplicate column name"
+  and fail on anything else.
 - Each JSON-API call is one statement in its own transaction. For multi-statement
   transactions use a libSQL client (`@libsql/client`: `batch`, `transaction`), or
   write it as one statement (`insert ... returning`, `update ... where`).

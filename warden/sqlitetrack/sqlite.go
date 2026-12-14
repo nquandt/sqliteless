@@ -61,7 +61,15 @@ type Config struct {
 	// mode the platform stops the app container instead.
 	StopApp     func()
 	L0Retention time.Duration // how long L0 files outlive their compaction into L1 (local disk)
-	Log         *slog.Logger
+
+	// The restore history in Blob: a full snapshot every SnapshotInterval,
+	// snapshots older than SnapshotRetention deleted (the newest is always
+	// kept), and with them every change file before them. 0: Litestream's
+	// default (24 h each).
+	SnapshotInterval  time.Duration
+	SnapshotRetention time.Duration
+
+	Log *slog.Logger
 
 	// Limits, for /status, warnings, and the memory watchdog.
 	MaxDBBytes      int64         // the database's size cap (0: none)
@@ -79,6 +87,12 @@ type Config struct {
 	// so whatever runs the app must stop it when warden exits.
 	// WARDEN_EXIT_AFTER_HANDOVER, default true.
 	ExitAfterHandover bool
+
+	// Fence, when set, is called the moment a handover starts (and when the
+	// lease is lost), before the write gate closes. warden serve uses it to
+	// refuse new writes at its gateway at once, instead of letting them wait
+	// behind the gate.
+	Fence func()
 
 	// Test seams: the lease and the replica, in place of Azure Blob.
 	testLease   func(id string) (leaseOps, error)
@@ -134,13 +148,18 @@ func (c Config) leaseClient() (*lease.Client, error) {
 	return lease.New(c.ConnString, lc, c.Log)
 }
 
-func (c Config) replicaClient() *abs.ReplicaClient {
+func (c Config) replicaClient() *abs.ReplicaClient { return c.absAt(c.Prefix) }
+
+// replicaAt is the replica of the database at prefix, in the same container.
+func (c Config) replicaAt(prefix string) litestream.ReplicaClient { return c.absAt(prefix) }
+
+func (c Config) absAt(prefix string) *abs.ReplicaClient {
 	rc := abs.NewReplicaClient()
 	rc.AccountName = c.Account
 	rc.AccountKey = c.AccountKey
 	rc.Endpoint = c.Endpoint
 	rc.Bucket = c.Container
-	rc.Path = c.Prefix + "/ltx"
+	rc.Path = prefix + "/ltx"
 	return rc
 }
 
@@ -515,6 +534,12 @@ func Run(ctx context.Context, c Config) error {
 		// NewStore copies it into the DB; set both.
 		store.L0Retention, db.L0Retention = c.L0Retention, c.L0Retention
 	}
+	if c.SnapshotInterval > 0 {
+		store.SnapshotInterval = c.SnapshotInterval
+	}
+	if c.SnapshotRetention > 0 {
+		store.SnapshotRetention = c.SnapshotRetention
+	}
 	if err := store.Open(ctx); err != nil {
 		return fmt.Errorf("open litestream: %w", err)
 	}
@@ -603,6 +628,9 @@ func Run(ctx context.Context, c Config) error {
 	handOver := func(reason string) error {
 		t0 := time.Now()
 		setState("draining:"+reason, "handing over ("+reason+"): the write gate is closing")
+		if c.Fence != nil {
+			c.Fence()
+		}
 		budget := c.DrainWait - 5*time.Second
 		if budget < 15*time.Second {
 			budget = 15 * time.Second
@@ -700,6 +728,9 @@ func Run(ctx context.Context, c Config) error {
 		case lease.Lost:
 			// Someone else may already be writing: no final sync, stop at once.
 			setState("lost", "lease lost: another replica may be writing")
+			if c.Fence != nil {
+				c.Fence()
+			}
 			cctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = g.Close(cctx)
 			cancel()

@@ -39,6 +39,9 @@ Azure Container Apps (Consumption plan + Blob).
     the next replica. When another replica breaks the lease, it does the
     same and then exits (code 0): see
     [when warden exits](#when-warden-exits).
+  - `warden restore` writes the database as of an earlier time or TXID to a
+    new file (and optionally a new blob prefix), without touching the live
+    one: see [restore to a point in time](docs/setup.md#restore-to-a-point-in-time).
   - The same steps can run as an init container and a sidecar instead
     (`sqlite-init` / `sqlite-run`, see [Configuration](#configuration)).
 - **One writer.** The blob lease is the lock: max one replica, and a new
@@ -188,7 +191,11 @@ Unit tests and throwaway agent work can skip the server entirely and use
 Client notes:
 
 - The first request after an idle period waits for the cold start (a few
-  seconds); set client timeouts to 30 s or more and retry on 502/503.
+  seconds); set client timeouts to 30 s or more and retry on 502/503. During a
+  rollout, writes are refused at once with 503 and `Retry-After`; see
+  [during a handover](docs/setup.md#during-a-handover).
+- Use `execute` or `batch`, not `executeMultiple`: quicSQL hides the SQLite
+  error of an `executeMultiple` as `internal error`.
 - Several app replicas can share one database: they all talk to the single
   sqliteless replica.
 - Keep transactions short. The writer is one SQLite connection; interactive
@@ -208,6 +215,17 @@ Client notes:
 | `SQLITELESS_EXPLORER` | | `true` serves the explorer at `/_explorer/` |
 | `SQLITELESS_LISTEN` | `0.0.0.0:7775` | listen address |
 | `SQLITELESS_QUICSQL_CONFIG` | | use your own quicSQL config file instead |
+| `SQLITELESS_TX_IDLE_TIMEOUT` | `30s` | an open transaction idle this long is rolled back |
+| `SQLITELESS_MAX_TX_LIFETIME` | `5m` | a stream (and its transaction) ends this long after it opened, busy or not |
+| `SQLITELESS_STATEMENT_TIMEOUT` | `30s` | a request running longer fails with "statement timed out" |
+| `SQLITELESS_MAX_SESSIONS` | `64` | open streams (Hrana sessions) for the database; past it, a new one gets 503 |
+| `SQLITELESS_MAX_CONCURRENT_REQUESTS` | no cap | requests in flight for the database; past it, a new one gets 503 |
+
+The last five are durations (`500ms`, `30s`, `2m`) or whole numbers, above
+zero; a bad value stops the start. See
+[transaction and session limits](docs/setup.md#transaction-and-session-limits).
+With `SQLITELESS_QUICSQL_CONFIG` they are checked but not used: set the same
+limits in your file.
 
 Storage and durability. With `AZURE_STORAGE_ACCOUNT` (or
 `AZURE_STORAGE_CONNECTION_STRING`) set, `warden serve` runs the whole replica:
@@ -226,6 +244,8 @@ them:
 | `WARDEN_PREFIX` | `db/default/app` | blob prefix for this database |
 | `WARDEN_DB` | `/data/app.db` | local database path |
 | `WARDEN_SYNC_INTERVAL` | `1s` | how often changes are uploaded to Blob: the most a hard crash can lose (handovers lose nothing); see [durability](docs/setup.md#durability-the-upload-interval-and-what-it-costs) |
+| `SQLITELESS_SNAPSHOT_RETENTION` | `24h` | how long the restore history in Blob is kept: a restore reaches back at least this minus `SQLITELESS_SNAPSHOT_INTERVAL`; see [restore to a point in time](docs/setup.md#restore-to-a-point-in-time) |
+| `SQLITELESS_SNAPSHOT_INTERVAL` | `24h` | how often a full snapshot is written to Blob (`24h`: the first check after 00:00 UTC) |
 | `WARDEN_DRAIN_WAIT` | `50s` | how long a stop waits for the hand-over |
 | `WARDEN_LEASE_TTL` / `WARDEN_LEASE_RENEW` | `15s` / `2s` | blob lease timing |
 | `WARDEN_HEALTH_ADDR` | `:7790` | `/health` (200 only while this replica is the writer; 503 with `state` and `reason` once it hands over or loses the lease), `/ready` (serving and writable), `/status` (size, disk, memory) |

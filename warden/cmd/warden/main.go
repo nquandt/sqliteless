@@ -6,6 +6,11 @@
 //	                                hand over); without it: the server only
 //	warden sqlite-init | sqlite-run (init container | sidecar, for the
 //	                                optional sidecar layout)
+//	warden restore -o <file> [--timestamp <RFC 3339> | --txid <hex>]
+//	               [--to-prefix <new prefix>]
+//	                                point-in-time copy; reads the live prefix
+//	                                only (no lease, no writes there)
+//	warden restore --list           what the history holds
 //
 //	warden quicsql --config <file>  quicSQL itself, when built in (build.sh)
 //
@@ -73,7 +78,7 @@ var quicsqlMain func()
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: warden serve|sqlite-init|sqlite-run")
+		fmt.Fprintln(os.Stderr, "usage: warden serve|sqlite-init|sqlite-run|restore")
 		os.Exit(2)
 	}
 	if os.Args[1] == "quicsql" && quicsqlMain != nil {
@@ -118,7 +123,7 @@ func main() {
 		conn = fmt.Sprintf("DefaultEndpointsProtocol=%s;AccountName=%s;AccountKey=%s;BlobEndpoint=%s;",
 			strings.SplitN(endpoint, ":", 2)[0], account, key, endpoint)
 	}
-	if account == "" && conn == "" && (os.Args[1] == "sqlite-init" || os.Args[1] == "sqlite-run") {
+	if account == "" && conn == "" && (os.Args[1] == "sqlite-init" || os.Args[1] == "sqlite-run" || os.Args[1] == "restore") {
 		fmt.Fprintln(os.Stderr, "warden: set AZURE_STORAGE_ACCOUNT (and AZURE_STORAGE_KEY, or use a managed identity)")
 		os.Exit(2)
 	}
@@ -163,6 +168,9 @@ func main() {
 			L0Retention:  dur("WARDEN_L0_RETENTION", time.Minute),
 			Log:          log,
 
+			SnapshotInterval:  mustDur("SQLITELESS_SNAPSHOT_INTERVAL", 24*time.Hour),
+			SnapshotRetention: mustDur("SQLITELESS_SNAPSHOT_RETENTION", 24*time.Hour),
+
 			MaxDBBytes:      maxDB,
 			MemoryLimit:     memLimit,
 			MemoryRestartAt: restartPct / 100,
@@ -183,6 +191,8 @@ func main() {
 			// Single container: restore, serve, replicate, hand over.
 			err = runAll(ctx, o, sqliteConfig(), log)
 		}
+	case "restore":
+		err = restoreCmd(ctx, sqliteConfig(), os.Args[2:])
 	case "sqlite-gate":
 		err = sqlitetrack.HoldGate(os.Args[2])
 	case "sqlite-init", "sqlite-run":
@@ -217,6 +227,12 @@ func serveOptions(log *slog.Logger) serve.Options {
 		Open:           os.Getenv("SQLITELESS_OPEN") == "true",
 		ConfigFile:     os.Getenv("SQLITELESS_QUICSQL_CONFIG"),
 	}
+	tuning, err := serve.TuningFromEnv(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "warden:", err)
+		os.Exit(2)
+	}
+	o.Tuning = tuning
 	if id := os.Getenv("SQLITELESS_ENTRA_CLIENT_ID"); id != "" {
 		if o.Token != "" || o.ReadToken != "" {
 			fmt.Fprintln(os.Stderr, "warden: SQLITELESS_ENTRA_CLIENT_ID replaces SQLITELESS_TOKEN/SQLITELESS_READ_TOKEN; set one or the other")
@@ -262,6 +278,10 @@ func runAll(ctx context.Context, o serve.Options, c sqlitetrack.Config, log *slo
 		return nil
 	}
 
+	// The gateway refuses new writes from the first step of a handover.
+	fence := &serve.Fence{}
+	o.Fence = fence
+	c.Fence = func() { fence.Close(time.Second) }
 	sctx, stopServe := context.WithCancel(context.Background())
 	defer stopServe()
 	serveDone := make(chan struct{})
@@ -300,6 +320,20 @@ func runAll(ctx context.Context, o serve.Options, c sqlitetrack.Config, log *slo
 		log.Info("exit: handed over after a lease break; another replica owns the database")
 	}
 	return err
+}
+
+// mustDur reads a positive duration, or exits.
+func mustDur(name string, def time.Duration) time.Duration {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		fmt.Fprintf(os.Stderr, "warden: %s=%q: want a positive duration such as 24h or 168h\n", name, v)
+		os.Exit(2)
+	}
+	return d
 }
 
 func mustSize(name, v string) int64 {

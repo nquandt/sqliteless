@@ -309,8 +309,8 @@ def query(sql, *args):
 
 - **Timeouts and retries.** The first request after idle waits for a cold
   start (a few seconds, longer for big databases). Use a 30 s timeout and
-  retry `502`/`503`/connection errors with backoff; during a rollout
-  hand-over, writes pause for up to a few seconds.
+  retry `502`/`503`/connection errors with backoff. During a rollout
+  hand-over, writes are refused with `503` at once (see below).
 - **Short transactions.** There is one writer connection. Prefer single
   statements or `batch`; avoid holding interactive transactions across
   network calls.
@@ -319,6 +319,68 @@ def query(sql, *args):
 - **Migrations.** Run them from your app's startup or a job, as for any SQLite
   database (`create table if not exists`, or your migration tool over the
   libSQL client).
+
+### During a handover
+
+When a replica stops or hands over (rollout, scale to zero, restart), it
+closes its write fence first. From that moment:
+
+- A new write gets `503` with `Retry-After: 2` at once. It was not run, so it
+  is safe to send again. `@libsql/client` reports it as `SERVER_ERROR`
+  ("Server returned HTTP status 503"). The JSON API body is
+  `{"error":{"message":"this replica is handing over: ..."}}`.
+- Reads still work until the replica stops.
+- A transaction that is already open can still run its statements and
+  commit. Requests on an open Hrana stream (with a baton) pass the fence.
+- A write that was already running finishes normally.
+
+Then the replica stops, and for a moment connections fail (reset or
+refused) until ingress sends traffic to the new replica. Retry both with
+backoff: wait about `Retry-After`, then 1, 2, 4 s, up to 30 s in total.
+A write that failed with a reset may or may not have committed; make
+retried writes idempotent (`insert ... on conflict do nothing`, a client-made
+id) where that matters.
+
+What counts as a write: any statement that is not `SELECT`, `VALUES`,
+`EXPLAIN`, `WITH ... SELECT`, a `PRAGMA` with no value, or `BEGIN`
+(deferred), `COMMIT`, `ROLLBACK`, `SAVEPOINT`, `RELEASE`. So
+`BEGIN IMMEDIATE` (`transaction("write")`) is refused too.
+
+Limits: the fence only knows streams by their baton. A client that keeps a
+Hrana stream open without a transaction (not `@libsql/client`, which only
+keeps one open for `transaction()`) passes the fence, and its write waits
+until the replica stops, as before. In the sidecar layout the gateway sees
+the stop only when its own container gets SIGTERM.
+
+### SQLite errors: use `execute` and `batch`, not `executeMultiple`
+
+`execute` and `batch` return SQLite's message and code (for example
+`SQLITE_ERROR`, "duplicate column name: b"). `executeMultiple` (a Hrana
+`sequence`) does not: quicSQL hides its errors as `internal error`, with no
+code. It works when nothing fails, but the app cannot tell a harmless repeat
+from a real failure.
+
+A schema setup that runs on every start, written so it can run again:
+
+```js
+// Tables and indexes: one batch, all or nothing.
+await db.batch([
+  `create table if not exists notes (id integer primary key, body text not null)`,
+  `create index if not exists notes_body on notes(body)`,
+], "write");
+
+// Added columns: one execute each, ignoring only the repeat.
+for (const sql of [`alter table notes add column done integer not null default 0`]) {
+  try {
+    await db.execute(sql);
+  } catch (e) {
+    if (!/duplicate column name/.test(e.message)) throw e;
+  }
+}
+```
+
+`harness/run.sh sqlite errors` checks that `execute` and `batch` keep
+returning the real error.
 
 ## 6. Operate it
 
@@ -341,8 +403,10 @@ curl -s -H "Authorization: Bearer $TOKEN" "${URL}backup" -o app-$(date +%F).db
 ```
 
 The server makes a consistent copy in its temp directory first, so it needs
-free disk about the size of the database. Turn on blob soft delete or
-versioning on the storage account to protect against deleting the container.
+free disk about the size of the database. To go back to an earlier state, see
+[restore to a point in time](#restore-to-a-point-in-time). Turn on blob soft
+delete or versioning on the storage account to protect against deleting the
+container.
 
 **Logs.** Logs go to the Log Analytics workspace `log-<name>`:
 
@@ -403,6 +467,144 @@ curl -s -H "Authorization: Bearer $TOKEN" "https://<app>/_sqliteless/status"
 
 To be told without looking, add a Log Analytics alert on
 `Log_s has "limits:"`.
+
+### Transaction and session limits
+
+The database has one writer. A client that opens a write transaction and then
+waits (a slow app, a network round trip per statement) blocks every other
+writer until it commits, or until quicSQL rolls it back. These settings bound
+that, and how many clients one replica serves:
+
+| Variable | Default | What it does |
+| --- | --- | --- |
+| `SQLITELESS_TX_IDLE_TIMEOUT` | `30s` | A transaction idle this long between requests is rolled back. The client's next request on it fails with `invalid or expired baton` (400). |
+| `SQLITELESS_MAX_TX_LIFETIME` | `5m` | A stream, and its transaction, ends this long after it opened, even while busy. Rolled back the same way. |
+| `SQLITELESS_STATEMENT_TIMEOUT` | `30s` | A request that runs longer is stopped with the error `statement timed out`. |
+| `SQLITELESS_MAX_SESSIONS` | `64` | Open streams (Hrana sessions) on the database. Past it, a new stream gets `too many open sessions` (503). Raise it for an app with many replicas or a large pool. |
+| `SQLITELESS_MAX_CONCURRENT_REQUESTS` | no cap | Requests in flight on the database. Past it, a new request gets `database busy: too many concurrent requests` (503). |
+
+Durations are Go durations (`500ms`, `10s`, `2m`); the two counts are whole
+numbers. Each must be above zero. A bad value stops warden at start with a
+message that names the variable. Unset, quicSQL's default applies.
+
+quicSQL looks for idle and expired transactions every 15 s (a fixed interval).
+So a transaction can hold the writer for up to 15 s past its idle time or
+lifetime before it is rolled back. A setting below 15 s still bounds the wait,
+but not to the exact value.
+
+For an app with interactive write transactions, a short idle time and lifetime
+keep one slow caller from blocking the others:
+
+```bash
+az containerapp update -g rg-myapp -n myapp \
+  --set-env-vars SQLITELESS_TX_IDLE_TIMEOUT=5s SQLITELESS_MAX_TX_LIFETIME=30s
+```
+
+With `SQLITELESS_QUICSQL_CONFIG`, warden does not write the quicSQL config, so
+these settings are not used (a bad value still stops the start). Set
+`tx_idle_timeout`, `max_tx_lifetime`, `statement_timeout`,
+`max_sessions_per_db` and `max_concurrent_per_db` under `limits:` in your file.
+
+### Restore to a point in time
+
+`warden restore` writes the database as it was at an earlier time or TXID into
+a new file. It reads the live database's history in Blob and nothing else: it
+takes no lease, writes nothing under the live prefix, and refuses to overwrite
+an existing file. The live replica keeps serving. It uses the same storage
+settings as `warden serve` (`AZURE_*`, `WARDEN_CONTAINER`, `WARDEN_PREFIX`).
+
+```text
+warden restore --list
+warden restore -o <new file> [--timestamp <RFC 3339 time> | --txid <hex TXID>] [--to-prefix <new prefix>]
+```
+
+- `--timestamp`: the last state committed before that time, e.g.
+  `2026-12-14T09:30:00Z`.
+- `--txid`: the state right after that Litestream transaction. TXIDs are
+  hex, as `--list`, `/health` (`replica_txid`) and the logs print them. One
+  TXID covers every commit of one upload (`WARDEN_SYNC_INTERVAL`), not one
+  SQLite transaction.
+- Neither: the latest state.
+- `--to-prefix`: also write the copy to a new, empty blob prefix in the same
+  container, so an instance can start from it. It refuses a prefix that holds
+  a database.
+- `--list` prints the history: files per level, snapshots, and the earliest
+  and latest restorable state.
+
+The copy gets a quick integrity check. It needs free disk about the size of
+the database where it is written.
+
+**In Azure.** Shared-key access is off on the storage account, so run it in
+the app's container, which has the managed identity and the settings:
+
+```bash
+az containerapp exec -n ca-sqliteless -g rg-sqliteless --container sqlite \
+  --command "warden restore --list"
+az containerapp exec -n ca-sqliteless -g rg-sqliteless --container sqlite \
+  --command "warden restore -o /data/restore.db --timestamp 2026-12-14T09:30:00Z --to-prefix db/sqliteless/app-r1"
+```
+
+The live database is at `db/<name>/<databaseName>` (`db/sqliteless/app` by
+default). The file in `/data` goes away with the replica; the new prefix stays.
+
+**Locally, or with a key.** The image's entrypoint is `warden`, so:
+
+```bash
+docker run --rm -v "$PWD:/out" -e AZURE_STORAGE_CONNECTION_STRING \
+  -e WARDEN_PREFIX=db/sqliteless/app ghcr.io/nquandt/sqliteless:latest \
+  restore -o /out/restore.db --timestamp 2026-12-14T09:30:00Z
+```
+
+With `docker compose` (Azurite):
+`docker compose run --rm -v "$PWD:/out" sqlite restore -o /out/restore.db --timestamp <time>`.
+
+**Look at the copy.** Without storage settings `warden serve` only serves the
+file, with no lease and no Blob:
+
+```bash
+docker run --rm -p 7775:7775 -v "$PWD:/data" -e WARDEN_DB=/data/restore.db \
+  -e SQLITELESS_OPEN=true ghcr.io/nquandt/sqliteless:latest
+```
+
+**Start an instance from the copy.** Restore with `--to-prefix`, then deploy
+with that prefix. The new replica restores the copy and replicates from there
+on; the old prefix is left as it was.
+
+```bash
+DATABASE_PREFIX=db/sqliteless/app-r1 RESOURCE_GROUP=rg-sqliteless ./deploy/azure/deploy.sh
+```
+
+Keep `DATABASE_PREFIX` set on later deploys, or they go back to the old
+prefix. Writes the old revision takes during the switch stay in the old
+prefix. Elsewhere, set `WARDEN_PREFIX` to the new prefix.
+
+**How far back.** Litestream keeps, under `<prefix>/ltx`:
+
+- a full snapshot every `SQLITELESS_SNAPSHOT_INTERVAL` (default `24h`). With
+  `24h` it is taken at the first check after 00:00 UTC, or when a replica
+  starts if there is none since then, and only if the database changed;
+- the changes, merged into 30-second, 5-minute and hourly files. The
+  per-transaction files are kept for about a minute after they are merged
+  (`WARDEN_L0_RETENTION`, `1m`).
+
+Each time a snapshot is due (and each time a replica starts), snapshots older
+than `SQLITELESS_SNAPSHOT_RETENTION` (default `24h`) are deleted, except the
+newest, and so are the change files before them. A restore needs a snapshot
+at or before its target, so it reaches back to the oldest snapshot left.
+With the defaults that is anywhere from 24 hours down to almost nothing:
+just after the daily snapshot the previous one is deleted, so only states
+since that snapshot remain. `warden restore --list` shows the
+current earliest point.
+
+To keep at least N of history, set `SQLITELESS_SNAPSHOT_RETENTION` to N plus
+the snapshot interval: `192h` keeps at least 7 days (`HISTORY_RETENTION=192h`
+with `deploy.sh`). Blob then holds a snapshot a day and all the changes in
+that time, a few times over (once per merge level).
+
+Precision: within the last minute or so, any transaction. Before that, the
+30-second files: a `--timestamp` restore gives the state at the last
+30-second boundary before the time, and a `--txid` that falls inside a
+30-second file fails with the nearest TXIDs it can restore.
 
 ### Durability: the upload interval, and what it costs
 
