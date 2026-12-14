@@ -217,6 +217,12 @@ func serveOptions(log *slog.Logger) serve.Options {
 		Open:           os.Getenv("SQLITELESS_OPEN") == "true",
 		ConfigFile:     os.Getenv("SQLITELESS_QUICSQL_CONFIG"),
 	}
+	tuning, err := serve.TuningFromEnv(os.Getenv)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "warden:", err)
+		os.Exit(2)
+	}
+	o.Tuning = tuning
 	if id := os.Getenv("SQLITELESS_ENTRA_CLIENT_ID"); id != "" {
 		if o.Token != "" || o.ReadToken != "" {
 			fmt.Fprintln(os.Stderr, "warden: SQLITELESS_ENTRA_CLIENT_ID replaces SQLITELESS_TOKEN/SQLITELESS_READ_TOKEN; set one or the other")
