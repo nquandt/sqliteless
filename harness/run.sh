@@ -6,6 +6,8 @@
 #   ./run.sh <sqlite|pg> crash            SIGKILL A under load, B takes over
 #   ./run.sh <sqlite|pg> chain            A -> B (writes more) -> C; C must have everything
 #   ./run.sh <sqlite|pg> all              rollout, crash, coldstart 10/100/1000
+#   ./run.sh sqlite failfast              writes under load, then a stop: refused fast with 503
+#   ./run.sh sqlite errors                SQLite errors reach the client through execute and batch
 set -uo pipefail
 cd "$(dirname "$0")"
 TRACK=$1; SCEN=$2; ARG=${3:-}
@@ -137,11 +139,47 @@ scen_chain() { # three generations: A seeds, B (restored) writes more, C must ha
   cleanup; replica_rm rc
 }
 
+# failfast (issue #8): writes under load and an open transaction, then a stop.
+# Each write sent after the stop must get 503 within 1 s, the transaction must
+# commit, and B (restored) must have every acknowledged write and the
+# transaction's rows. Single-container layout.
+scen_failfast() {
+  export RUN="$TRACK-failfast-$(date +%s)"
+  cleanup
+  up ra $PA >/dev/null || return 1
+  schema $PA
+  local f; f=$(node driver/failfast.mjs "$(url $PA)" "$OUT/$RUN-writer" ra)
+  local b; b=$(up rb $PB) || return 1
+  local v; v=$(node driver/verify.mjs "$TRACK" "$(url $PB)" "$OUT/$RUN-writer.acks")
+  local ntx; ntx=$(count $PB "t WHERE id IN (-1, -2)")
+  replica_logs ra; replica_logs rb
+  local pass=false
+  echo "$f" | grep -q '"pass":true' && echo "$v" | grep -q '"lost":0,' && [ "$ntx" = 2 ] && pass=true
+  record "{\"track\":\"$TRACK\",\"scenario\":\"failfast\",\"pass\":$pass,\"b\":$b,\"tx_rows\":${ntx:-0},\"writer\":$f,\"verify\":$v}"
+  [ -n "${KEEP:-}" ] || cleanup
+  $pass
+}
+
+# errors (issue #11): the SQLite message and code reach @libsql/client through
+# execute and batch (executeMultiple hides them; see docs/setup.md).
+scen_errors() {
+  export RUN="$TRACK-errors-$(date +%s)"
+  cleanup
+  up ra $PA >/dev/null || return 1
+  local e; e=$(node driver/errors.mjs "$(url $PA)")
+  replica_logs ra
+  record "{\"track\":\"$TRACK\",\"scenario\":\"errors\",\"result\":${e:-null}}"
+  cleanup
+  echo "$e" | grep -q '^{"pass":true'
+}
+
 case "$SCEN" in
   rollout) scen_rollout ;;
   crash) scen_crash ;;
   coldstart) scen_coldstart "$ARG" ;;
   chain) scen_chain ;;
+  failfast) scen_failfast ;;
+  errors) scen_errors ;;
   all)
     scen_rollout; scen_crash; scen_chain
     for mb in 10 100 1000; do scen_coldstart $mb; done ;;
