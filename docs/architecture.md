@@ -5,8 +5,11 @@ reasons in [why.md](why.md).
 
 ## 1. You, your projects, and their databases
 
-One sqliteless deployment serves one database. A project uses one or more;
-every app replica of a project talks to the same database over HTTPS. On your
+One sqliteless deployment serves one database, or several
+(`SQLITELESS_DATABASES`, each at `/<name>/` with its own tokens, lease and
+blob prefix; see [setup.md](setup.md#several-databases-in-one-deployment)).
+A project uses one or more; every app replica of a project talks to the same
+database over HTTPS. On your
 laptop the same app code points at the compose stack, or straight at a file.
 
 ```mermaid

@@ -9,6 +9,11 @@
 #   LOCATION         required when the resource group does not exist yet
 #   NAME             resource name prefix (default: sqliteless)
 #   DATABASE_NAME    database name, the URL path /<name>/ (default: app)
+#   DATABASES        several databases in this deployment, comma-separated, e.g.
+#                    todo,notes: each at /<db>/; replaces DATABASE_NAME. With
+#                    AUTH=token each gets its own token: SQLITELESS_TOKEN_<DB>
+#                    (upper case, - as _), generated if unset (printed once).
+#                    With AUTH=entra the roles below apply to every database.
 #   IMAGE            image to deploy (default: ghcr.io/nquandt/sqliteless:sha-<short
 #                    SHA of HEAD>, the image CI published for this commit), e.g.
 #                    ghcr.io/nquandt/sqliteless:latest
@@ -40,6 +45,7 @@ cd "$(dirname "$0")/../.."
 : "${RESOURCE_GROUP:?set RESOURCE_GROUP}"
 NAME=${NAME:-sqliteless}
 DATABASE_NAME=${DATABASE_NAME:-app}
+DATABASES=${DATABASES:-}
 SIZE=${SIZE:-xsmall}
 MAX_DB_SIZE=${MAX_DB_SIZE:-}
 MIN_REPLICAS=${MIN_REPLICAS:-0}
@@ -123,7 +129,21 @@ echo "using image $IMAGE"
 
 GENERATED=
 AUTH_PARAMS=(auth="$AUTH")
-if [ "$AUTH" = token ]; then
+DB_TOKENS=()
+if [ -n "$DATABASES" ]; then
+  dbs_json=$(printf '%s' "$DATABASES" | tr -d ' ' | sed 's/,/","/g')
+  AUTH_PARAMS+=(databases="[\"$dbs_json\"]")
+fi
+if [ "$AUTH" = token ] && [ -n "$DATABASES" ]; then
+  toks=
+  for db in $(printf '%s' "$DATABASES" | tr ',' ' '); do
+    var=SQLITELESS_TOKEN_$(printf '%s' "$db" | tr 'a-z-' 'A-Z_')
+    tok=${!var:-}
+    if [ -z "$tok" ]; then tok=$(openssl rand -hex 32); DB_TOKENS+=("$var=$tok"); fi
+    toks="${toks:+$toks,}\"$db\":\"$tok\""
+  done
+  AUTH_PARAMS+=(databaseTokens="{$toks}")
+elif [ "$AUTH" = token ]; then
   if [ -z "${SQLITELESS_TOKEN:-}" ]; then
     SQLITELESS_TOKEN=$(openssl rand -hex 32)
     GENERATED=1
@@ -166,7 +186,13 @@ fi
 
 echo
 echo "url:   $URL"
-if [ "$AUTH" = token ]; then
+if [ -n "$DATABASES" ]; then
+  echo "databases: ${URL%/*/}/<db>/ for each of $DATABASES"
+  for t in "${DB_TOKENS[@]}"; do
+    echo "token: $t"
+  done
+  [ ${#DB_TOKENS[@]} = 0 ] || echo "       (generated; keep them: re-running without them rotates them)"
+elif [ "$AUTH" = token ]; then
   if [ -n "$GENERATED" ]; then
     echo "token: $SQLITELESS_TOKEN"
     echo "       (generated; keep it: re-running without SQLITELESS_TOKEN rotates it)"

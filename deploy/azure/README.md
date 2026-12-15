@@ -112,7 +112,7 @@ vCPU. The options, from least to most change:
 | --- | --- | --- | --- |
 | Bigger `SIZE` (up to 4 vCPU / 8 GiB on Consumption) | about 8 GiB, community-measured | none (billed only while active) | higher per-second price while active; restore time grows with size |
 | Make the database smaller | same disk, less data | none | move large values (files, blobs, JSON documents) to Blob and keep a reference ([research/04](../../docs/research/04-blob-offload.md)); `VACUUM` |
-| Split into several databases | each gets its own replica and disk | none | one deployment per database; no cross-database transactions |
+| Split into several databases | each gets its own replica and disk | none | one deployment per database; no cross-database transactions. (Several databases in one deployment, `SQLITELESS_DATABASES`, share one replica's disk, so they do not help here.) |
 | **Azure Files NFS mount** for `/data` | the share size, independent of vCPU | an SSD share; the provisioned v2 minimum is 32 GiB (Microsoft quoted about $3.20/month in West US 2) | needs a custom VNet for the environment; no encryption in transit; every uncached page read and every commit goes over the network; SQLite on NFS needs testing (locking, WAL shared memory) |
 | Azure Files SMB mount | the share size | none on standard (pay per GB) | not for the live database: SQLite needs byte-range locks that SMB mounts often disable (`nobrl`), and the write gate depends on them |
 | Dedicated workload profile (D4 and up) | more per node, still ephemeral | billed per node while nodes run | node start is slow, so it is not really scale to zero |

@@ -55,6 +55,15 @@ param entraTenantId string = tenant().tenantId
 @description('Database name: the URL path (https://<app>/<databaseName>/) and the file name.')
 param databaseName string = 'app'
 
+@description('''Several databases in this deployment (SQLITELESS_DATABASES), e.g. ['todo', 'notes']:
+each at https://<app>/<db>/, in Blob at db/<name>/<db>. Replaces databaseName, appToken and readToken.
+Empty: one database (databaseName).''')
+param databases array = []
+
+@description('With databases and auth=token: the read-write token of each database, e.g. {"todo": "<token>", "notes": "<token>"}.')
+@secure()
+param databaseTokens object = {}
+
 @description('''Replica size: xsmall 0.25 vCPU / 0.5 GiB, small 0.5 / 1, medium 1 / 2,
 large 2 / 4. Ephemeral disk (database + recent changes) grows with vCPU: keep the
 database well under it (about 4 GiB at <= 1 vCPU, 8 GiB above). See
@@ -200,7 +209,10 @@ var storageEnv = [
 ]
 
 var useTokens = auth == 'token'
-var tokenSecrets = !useTokens ? [] : concat(
+var multi = !empty(databases)
+var multiSecrets = [for db in databases: { name: 'token-${db}', value: databaseTokens[db] }]
+var multiTokenEnv = [for db in databases: { name: 'SQLITELESS_TOKEN_${toUpper(replace(db, '-', '_'))}', secretRef: 'token-${db}' }]
+var tokenSecrets = !useTokens ? [] : multi ? multiSecrets : concat(
   [{ name: 'app-token', value: appToken }],
   empty(readToken) ? [] : [{ name: 'read-token', value: readToken }]
 )
@@ -209,7 +221,7 @@ var tokenEnv = !useTokens
       { name: 'SQLITELESS_ENTRA_CLIENT_ID', value: entraClientId }
       { name: 'SQLITELESS_ENTRA_TENANT_ID', value: entraTenantId }
     ]
-  : concat(
+  : multi ? multiTokenEnv : concat(
       [{ name: 'SQLITELESS_TOKEN', secretRef: 'app-token' }],
       empty(readToken) ? [] : [{ name: 'SQLITELESS_READ_TOKEN', secretRef: 'read-token' }]
     )
@@ -248,7 +260,7 @@ resource app 'Microsoft.App/containerApps@2024-03-01' = {
           image: image
           args: ['serve']
           env: concat(storageEnv, [
-            { name: 'SQLITELESS_DB', value: databaseName }
+            multi ? { name: 'SQLITELESS_DATABASES', value: join(databases, ',') } : { name: 'SQLITELESS_DB', value: databaseName }
             { name: 'SQLITELESS_EXPLORER', value: string(explorer) }
             { name: 'SQLITELESS_MAX_DB_SIZE', value: maxDbSize }
           ], tokenEnv)
@@ -334,7 +346,7 @@ resource easyAuth 'Microsoft.App/containerApps/authConfigs@2024-03-01' = {
 }
 
 @description('Base URL for clients: libSQL (https) and the JSON API (<url>query).')
-output url string = 'https://${app.properties.configuration.ingress.fqdn}/${databaseName}/'
+output url string = 'https://${app.properties.configuration.ingress.fqdn}/${multi ? databases[0] : databaseName}/'
 output storageAccount string = storage.name
 output containerApp string = app.name
 @description('auth=entra: the scope apps request a token for with their managed identity.')

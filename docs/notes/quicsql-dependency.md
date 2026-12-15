@@ -38,6 +38,10 @@ Used:
   `harness/lib.sh`).
 - `/backup` (docs/setup.md) and `/export` (its size cap), and `/_health`.
 - Bearer-token auth with two principals and read-write / read-only grants.
+  With several databases (`SQLITELESS_DATABASES`, #15): several `databases:`
+  entries in one process, path routing (`/<db>/…`), two principals per
+  database (`app-<name>`, `reader-<name>`) granted on that database only, and
+  `max_sessions_per_db` / `max_concurrent_per_db`, which count per database.
 - Limits: `max_result_bytes`, `max_request_bytes`, `max_export_bytes`; the
   file backend with `pragmas_preset: recommended`, `hard_heap_limit`,
   `max_page_count`, and the pool settings.
@@ -46,7 +50,7 @@ Used:
 Not used, or not configured: the control plane (`/_admin`), the meta store's
 provisioning and enrollment, session tokens and cookies, keyring and mTLS
 auth, the change feed (`/changes`), blob and changeset endpoints, vault
-(encrypted) databases, more than one database, host routing, HTTP/2, HTTP/3
+(encrypted) databases, host routing, HTTP/2, HTTP/3
 and Unix-socket transports, CORS, rate limits, `/_metrics`. The gateway passes
 every `/<db>/…` path through, so the endpoints above are reachable but nothing
 in sqliteless depends on them. The session limits of #9 (transaction idle
