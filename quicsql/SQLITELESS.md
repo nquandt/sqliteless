@@ -20,6 +20,10 @@ request as it stands, and leaves once a quicSQL release has it.
   upstream would not take) says so in its entry.
 - **One entry per divergence**, with an ID (D1, D2, …) that never gets reused.
   List every file it changes. An entry stays after it is resolved, with how.
+- **Rename before any standalone release.** The copy uses the quicSQL name
+  only to say where the code comes from (Apache 2.0 section 6 grants no
+  trademark rights). If it is ever published on its own (a module, binary,
+  image, docs or releases of its own), it first gets a name of its own.
 - **Mark modified files.** Each changed upstream file carries, at the top,
   `// Modified by sqliteless: see SQLITELESS.md (Dn).` (Apache 2.0 section
   4(b) asks that modified files say so.)
