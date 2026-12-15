@@ -333,13 +333,29 @@ closes its write fence first. From that moment:
 - A transaction that is already open can still run its statements and
   commit. Requests on an open Hrana stream (with a baton) pass the fence.
 - A write that was already running finishes normally.
+- A request that quicSQL does not answer before it stops (for example a
+  write that waits behind the closed write gate) also gets `503` with
+  `Retry-After`, with the message `this replica is stopping: ...`. The
+  write gate holds every write from the start of the handover, so such a
+  write did not commit.
+- Each answer carries `Connection: close`: the gateway closes the
+  connection after it answers, so a client that keeps one connection (the
+  libSQL web client does) opens a new one for its next request.
 
-Then the replica stops, and for a moment connections fail (reset or
-refused) until ingress sends traffic to the new replica. Retry both with
-backoff: wait about `Retry-After`, then 1, 2, 4 s, up to 30 s in total.
-A write that failed with a reset may or may not have committed; make
-retried writes idempotent (`insert ... on conflict do nothing`, a client-made
-id) where that matters.
+The gateway answers like this until the process exits. Only a request that
+is on its way at that moment gets a reset (`ECONNRESET`, "socket hang up",
+`fetch failed`): its connection was not accepted, or not answered, before
+the process exited. That is the last millisecond or so of the stop; in the
+harness (`./run.sh sqlite keepalive`) a client writing in a loop on one
+connection gets hundreds of `503`s and then one reset. After the exit,
+connections fail (reset or refused) until ingress sends traffic to the new
+replica; how they fail depends on the platform's proxy.
+
+Retry `503`, resets and refused connections with backoff: wait about
+`Retry-After`, then 1, 2, 4 s, up to 30 s in total. A `503` is proof that
+the write did not commit. A reset is not: the write may or may not have
+committed. Make writes you retry after a reset idempotent
+(`insert ... on conflict do nothing`, a client-made id) where that matters.
 
 What counts as a write: any statement that is not `SELECT`, `VALUES`,
 `EXPLAIN`, `WITH ... SELECT`, a `PRAGMA` with no value, or `BEGIN`

@@ -8,6 +8,7 @@
 #   ./run.sh sqlite pitr                  write A, note time/TXID, write B; restore copies have A only
 #   ./run.sh <sqlite|pg> all              rollout, crash, coldstart 10/100/1000
 #   ./run.sh sqlite failfast              writes under load, then a stop: refused fast with 503
+#   ./run.sh sqlite keepalive             as failfast, plus one keep-alive client: 503, not resets
 #   ./run.sh sqlite errors                SQLite errors reach the client through execute and batch
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -213,6 +214,25 @@ scen_failfast() {
   $pass
 }
 
+# keepalive (issue #14): as failfast with no transaction, plus one client on one
+# keep-alive connection writing in a loop with no retry. Each request sent
+# after the fence closes gets 503, not a reset, until the process exits.
+scen_keepalive() {
+  export RUN="$TRACK-keepalive-$(date +%s)"
+  cleanup
+  up ra $PA >/dev/null || return 1
+  schema $PA
+  local f; f=$(node driver/failfast.mjs "$(url $PA)" "$OUT/$RUN-writer" ra keepalive)
+  local b; b=$(up rb $PB) || return 1
+  local v; v=$(node driver/verify.mjs "$TRACK" "$(url $PB)" "$OUT/$RUN-writer.acks")
+  replica_logs ra; replica_logs rb
+  local pass=false
+  echo "$f" | grep -q '"pass":true' && echo "$v" | grep -q '"lost":0,' && pass=true
+  record "{\"track\":\"$TRACK\",\"scenario\":\"keepalive\",\"pass\":$pass,\"b\":$b,\"writer\":$f,\"verify\":$v}"
+  [ -n "${KEEP:-}" ] || cleanup
+  $pass
+}
+
 # errors (issue #11): the SQLite message and code reach @libsql/client through
 # execute and batch (executeMultiple hides them; see docs/setup.md).
 scen_errors() {
@@ -233,6 +253,7 @@ case "$SCEN" in
   chain) scen_chain ;;
   pitr) scen_pitr ;;
   failfast) scen_failfast ;;
+  keepalive) scen_keepalive ;;
   errors) scen_errors ;;
   all)
     scen_rollout; scen_crash; scen_chain

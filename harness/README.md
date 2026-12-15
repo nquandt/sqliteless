@@ -52,6 +52,7 @@ RES_MAIN="--cpus 0.25 --memory 512m" ./run.sh sqlite rollout   # replica size
 Q_TIMEOUT=180 ./run.sh sqlite coldstart 1000        # slow seeding at small sizes
 ./run.sh pg rollout
 ./run.sh sqlite failfast   # writes during a stop: refused at once with 503
+./run.sh sqlite keepalive  # as failfast, plus one keep-alive client: 503 until the exit, not resets
 ./run.sh sqlite errors     # SQLite errors reach @libsql/client (execute, batch)
 ```
 
