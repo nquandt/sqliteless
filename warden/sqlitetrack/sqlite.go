@@ -97,6 +97,10 @@ type Config struct {
 	// Test seams: the lease and the replica, in place of Azure Blob.
 	testLease   func(id string) (leaseOps, error)
 	testReplica litestream.ReplicaClient
+	// For warden import: the lease taken without a break, and the replica
+	// at any prefix.
+	testAcquire   func(ctx context.Context) (importLease, error)
+	testReplicaAt func(prefix string) litestream.ReplicaClient
 }
 
 // leaseOps is what Run needs of the lease: *lease.Held and its Client.
