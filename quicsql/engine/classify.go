@@ -1,7 +1,10 @@
+// Modified by sqliteless: see SQLITELESS.md (D1).
+
 package engine
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"regexp"
@@ -35,9 +38,65 @@ func (e *Engine) Run(ctx context.Context, q Queryer, s Statement) (*Result, erro
 		}
 	}
 	if isReadOnly(s.SQL) || hasReturning(s.SQL) {
-		return e.Query(ctx, q, s)
+		switch strings.ToUpper(firstToken(s.SQL)) {
+		case "SELECT", "VALUES", "EXPLAIN", "PRAGMA":
+			if !hasReturning(s.SQL) {
+				return e.Query(ctx, q, s) // changes no rows: RowsAffected stays 0
+			}
+		}
+		before, measured := totalChanges(ctx, q)
+		res, err := e.Query(ctx, q, s)
+		if err == nil && measured {
+			res.RowsAffected = changesSince(ctx, q, before)
+		}
+		return res, err
 	}
-	return e.Exec(ctx, q, s)
+	before, measured := totalChanges(ctx, q)
+	res, err := e.Exec(ctx, q, s)
+	if err == nil && measured {
+		res.RowsAffected = changesSince(ctx, q, before)
+	}
+	return res, err
+}
+
+// totalChanges reads sqlite3_total_changes() on q's one connection, before a
+// statement runs, so changesSince can tell whether that statement changed rows.
+// It measures only on a *sql.Conn or *sql.Tx: on the *sql.DB pool the next
+// query may run on another connection, so the caller keeps the driver's count.
+func totalChanges(ctx context.Context, q Queryer) (int64, bool) {
+	switch q.(type) {
+	case *sql.Conn, *sql.Tx:
+	default:
+		return 0, false
+	}
+	var n int64
+	rows, err := q.QueryContext(ctx, "SELECT total_changes()")
+	if err != nil {
+		return 0, false
+	}
+	defer rows.Close()
+	if !rows.Next() || rows.Scan(&n) != nil {
+		return 0, false
+	}
+	return n, true
+}
+
+// changesSince reports the rows the statement just run changed, as
+// sqlite3_changes() after its last step (what libSQL/sqld report): 0 when
+// total_changes() did not move, because sqlite3_changes() keeps the count of
+// the last INSERT/UPDATE/DELETE across DDL and reads, and a statement with
+// RETURNING read through database/sql's Rows never gets a driver Result.
+func changesSince(ctx context.Context, q Queryer, before int64) int64 {
+	var total, changes int64
+	rows, err := q.QueryContext(ctx, "SELECT total_changes(), changes()")
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	if !rows.Next() || rows.Scan(&total, &changes) != nil || total == before {
+		return 0
+	}
+	return changes
 }
 
 // IsReadOnly reports whether a statement only reads (SELECT and friends, and not

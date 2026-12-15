@@ -126,7 +126,9 @@ snapshot. Result: 3.5-4.7 s at 1 GB with 1x disk
   ("bottomless") targets S3, not Azure.
 
 Whether to keep quicSQL pinned, fork it, or build the server into `warden`:
-[notes/quicsql-dependency.md](notes/quicsql-dependency.md).
+[notes/quicsql-dependency.md](notes/quicsql-dependency.md). Since #18 the
+repository carries quicSQL as a copy in `quicsql/`, with every divergence
+from upstream logged in `quicsql/SQLITELESS.md`.
 
 ## Why Entra auth is in the container, with Easy Auth in front
 

@@ -10,8 +10,8 @@
 # points modernc.org/sqlite at a copy of the pinned module (symlinks, plus one
 # patched file) through a temporary go.mod, so gosqlite.org serves "sqlite"
 # for quicSQL, Litestream and warden alike. Both run on the same
-# modernc.org/sqlite/lib SQLite library. quicSQL itself is a patched copy too
-# (patches/, see below). A plain `go build ./cmd/warden`
+# modernc.org/sqlite/lib SQLite library. quicSQL is the copy in ../quicsql
+# (go.mod's replace). A plain `go build ./cmd/warden`
 # leaves quicSQL out and runs a quicsql binary from PATH instead.
 set -eu
 cmd=${1:?usage: build.sh build|test|vet [go flags and packages...]}
@@ -29,18 +29,10 @@ cp -rs "$(dirname "$src")" "$tmp/sqlite"
 chmod -R u+w "$tmp/sqlite"
 rm "$tmp/sqlite/sqlite.go"
 awk -v l="$line" '$0 == l { print "\t_, _ = sql.Register, newDriver // \"sqlite\" is gosqlite.org (warden/build.sh)"; next } { print }' "$src" > "$tmp/sqlite/sqlite.go"
-# quicSQL gets the patches in patches/quicsql-*.patch: a copy of the pinned
-# module (a real copy, ~2 MB: go:embed refuses symlinks), patched. Each patch
-# says why; drop it once the pinned quicSQL has the fix.
-cp -r "$(go list -m -f '{{.Dir}}' quicsql.net)" "$tmp/quicsql"
-chmod -R u+w "$tmp/quicsql"
-for p in patches/quicsql-*.patch; do
-  if ! (cd "$tmp/quicsql" && git apply -p1 "$OLDPWD/$p"); then
-    echo "build.sh: $p does not apply to $(go list -m quicsql.net); update or drop it" >&2
-    exit 1
-  fi
-done
 cp go.mod "$tmp/go.mod"
 cp go.sum "$tmp/go.sum"
-go mod edit -modfile="$tmp/go.mod" -replace "modernc.org/sqlite=$tmp/sqlite" -replace "quicsql.net=$tmp/quicsql"
+# go.mod's relative replace of quicsql.net (the copy in ../quicsql, see
+# quicsql/SQLITELESS.md) would resolve from $tmp: make it absolute.
+go mod edit -modfile="$tmp/go.mod" -replace "modernc.org/sqlite=$tmp/sqlite" \
+  -replace "quicsql.net=$(cd ../quicsql && pwd)"
 go "$cmd" -modfile="$tmp/go.mod" -tags quicsql "$@"

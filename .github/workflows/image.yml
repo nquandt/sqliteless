@@ -32,7 +32,16 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version-file: warden/go.mod
-          cache-dependency-path: warden/go.sum
+          cache-dependency-path: |
+            warden/go.sum
+            quicsql/go.sum
+      - name: quicSQL copy
+        working-directory: quicsql
+        # The divergences from upstream are all logged (SQLITELESS.md), and
+        # upstream's own tests still pass.
+        run: |
+          ./upstream-diff.sh --check
+          go vet ./... && go test ./...
       - name: Test
         working-directory: warden
         # -tags pg: the Postgres research commands, left out of the image.
