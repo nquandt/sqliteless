@@ -33,15 +33,18 @@ function Login({ session }: { session: Session }) {
     return (
       <Centered>
         <Logo />
-        <h2>{db}</h2>
-        <p className="muted">Sign in with your Microsoft Entra account. You need the Database.Read or Database.Write role on this database.</p>
+        <DbName session={session} as="h2" />
+        <p className="muted">
+          Sign in with your Microsoft Entra account. You need the Database.Read or Database.Write role
+          {session.config.databases ? ` (or Database.${db}.Read or Database.${db}.Write)` : ""} on this database.
+        </p>
         <button className="primary" onClick={() => session.login()}>Sign in with Microsoft</button>
       </Centered>
     );
   return (
     <Centered>
       <Logo />
-      <h2>{db}</h2>
+      <DbName session={session} as="h2" />
       <form onSubmit={(e) => { e.preventDefault(); session.login(token); location.reload(); }}>
         <p className="muted">This database uses bearer tokens. The token stays in this browser tab only.</p>
         {rejected && <p className="err">That token was rejected.</p>}
@@ -49,6 +52,19 @@ function Login({ session }: { session: Session }) {
         <button className="primary" disabled={token.length < 16}>Connect</button>
       </form>
     </Centered>
+  );
+}
+
+/** The database's name; with several, a picker. */
+function DbName({ session, as: As }: { session: Session; as: "h2" | "strong" }) {
+  const { database, databases } = session.config;
+  if (!databases || databases.length < 2) return <As>{database}</As>;
+  return (
+    <As>
+      <select aria-label="Database" value={database} onChange={(e) => session.switchTo(e.target.value)}>
+        {databases.map((d) => <option key={d} value={d}>{d}</option>)}
+      </select>
+    </As>
   );
 }
 
@@ -107,7 +123,7 @@ function Explorer({ session }: { session: Session }) {
     <div className="app">
       <header>
         <Logo />
-        <strong>{db}</strong>
+        <DbName session={session} as="strong" />
         <span className={`badge ${mode}`}>{mode === "open" ? "no auth" : mode === "entra" ? "Entra ID" : "token"}</span>
         {me && <span className={`badge level-${me.level}`}>{me.level}</span>}
         <span className="spacer" />

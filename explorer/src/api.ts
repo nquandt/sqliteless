@@ -8,6 +8,7 @@ import {
 export type ServerConfig = {
   mode: "open" | "token" | "entra";
   database: string;
+  databases?: string[]; // several databases: the user picks one (database is the pick)
   clientId?: string;
   tenantId?: string;
   authority?: string;
@@ -32,6 +33,7 @@ export class ApiError extends Error {
 
 const TOKEN_KEY = "sqliteless.token";
 const REJECTED_KEY = "sqliteless.rejected";
+const DB_KEY = "sqliteless.db";
 
 /** True once after the server rejected the stored token. */
 export function tokenWasRejected(): boolean {
@@ -50,7 +52,10 @@ export class Session {
   static async load(): Promise<Session> {
     const r = await fetch("/_sqliteless/config");
     if (!r.ok) throw new Error(`config: HTTP ${r.status}`);
-    const s = new Session((await r.json()) as ServerConfig);
+    const cfg = (await r.json()) as ServerConfig;
+    const want = sessionStorage.getItem(DB_KEY);
+    if (want && cfg.databases?.includes(want)) cfg.database = want;
+    const s = new Session(cfg);
     if (s.config.mode === "entra") await s.initEntra();
     return s;
   }
@@ -72,26 +77,42 @@ export class Session {
     if (this.account) this.msal.setActiveAccount(this.account);
   }
 
+  /** With several databases each has its own token. */
+  private get tokenKey(): string {
+    return this.config.databases ? `${TOKEN_KEY}.${this.config.database}` : TOKEN_KEY;
+  }
+
+  /** The gateway's status and whoami name the database with several. */
+  private get dbParam(): string {
+    return this.config.databases ? `?db=${encodeURIComponent(this.config.database)}` : "";
+  }
+
+  /** Open another of the deployment's databases. */
+  switchTo(db: string) {
+    sessionStorage.setItem(DB_KEY, db);
+    location.reload();
+  }
+
   /** True when the user still has to sign in or enter a token. */
   needsLogin(): boolean {
     if (this.config.mode === "entra") return !this.account;
-    if (this.config.mode === "token") return !sessionStorage.getItem(TOKEN_KEY);
+    if (this.config.mode === "token") return !sessionStorage.getItem(this.tokenKey);
     return false;
   }
 
   login(token?: string) {
-    if (this.config.mode === "token" && token) sessionStorage.setItem(TOKEN_KEY, token);
+    if (this.config.mode === "token" && token) sessionStorage.setItem(this.tokenKey, token);
     if (this.config.mode === "entra") void this.msal!.loginRedirect({ scopes: [this.config.scope!] });
   }
 
   logout() {
-    sessionStorage.removeItem(TOKEN_KEY);
+    sessionStorage.removeItem(this.tokenKey);
     if (this.config.mode === "entra" && this.msal) void this.msal.logoutRedirect({ account: this.account });
     else location.reload();
   }
 
   private async bearer(): Promise<string | undefined> {
-    if (this.config.mode === "token") return sessionStorage.getItem(TOKEN_KEY) ?? undefined;
+    if (this.config.mode === "token") return sessionStorage.getItem(this.tokenKey) ?? undefined;
     if (this.config.mode !== "entra") return undefined;
     const req = { scopes: [this.config.scope!], account: this.account };
     try {
@@ -115,7 +136,7 @@ export class Session {
     }
     if (r.status === 401 && this.config.mode === "token") {
       // back to the token form, with a note
-      sessionStorage.removeItem(TOKEN_KEY);
+      sessionStorage.removeItem(this.tokenKey);
       sessionStorage.setItem(REJECTED_KEY, "1");
       location.reload();
     }
@@ -125,12 +146,12 @@ export class Session {
   }
 
   whoami(): Promise<{ mode: string; principal?: Principal }> {
-    return this.post("/_sqliteless/whoami") as Promise<{ mode: string; principal?: Principal }>;
+    return this.post(`/_sqliteless/whoami${this.dbParam}`) as Promise<{ mode: string; principal?: Principal }>;
   }
 
   /** Size, disk and memory against the replica's limits (warden's /status). */
   status(): Promise<LimitsStatus> {
-    return this.post("/_sqliteless/status") as Promise<LimitsStatus>;
+    return this.post(`/_sqliteless/status${this.dbParam}`) as Promise<LimitsStatus>;
   }
 
   query(sql: string, args: unknown[] = []): Promise<Result> {
