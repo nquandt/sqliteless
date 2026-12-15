@@ -15,8 +15,10 @@ import (
 	"github.com/nquandt/sqliteless/warden/serve"
 )
 
-// quicsqlVersion is the quicSQL module version pinned in go.mod.
-const quicsqlVersion = "v0.6.0"
+// quicsqlVersion is the upstream quicSQL release that the copy in ../quicsql
+// is based on, marked as carrying sqliteless's divergences
+// (quicsql/SQLITELESS.md).
+const quicsqlVersion = "v0.6.0+sqliteless"
 
 func init() {
 	serve.BuiltinQuicSQL = true

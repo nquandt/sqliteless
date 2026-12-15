@@ -32,15 +32,16 @@ FROM --platform=$BUILDPLATFORM ${GO_IMAGE} AS build
 ARG TARGETOS=linux TARGETARCH
 ENV CGO_ENABLED=0 GOFLAGS=-trimpath
 WORKDIR /src/warden
+# quicSQL is the copy in quicsql/ (warden/go.mod's replace; quicsql/SQLITELESS.md).
+COPY quicsql/ ../quicsql/
 COPY warden/go.mod warden/go.sum ./
 RUN --mount=type=secret,id=extra_ca,required=false \
     if [ -f /run/secrets/extra_ca ]; then cat /run/secrets/extra_ca >> /etc/ssl/certs/ca-certificates.crt; fi && \
     go mod download
 COPY warden/ ./
 COPY --from=explorer /src/warden/explorer/dist/ ./explorer/dist/
-# One binary: build.sh builds quicSQL (pinned in warden/go.mod, checksums in
-# go.sum) into warden, which serve runs as `warden quicsql`. See
-# docs/notes/image-size.md.
+# One binary: build.sh builds quicSQL (the copy in quicsql/) into warden,
+# which serve runs as `warden quicsql`. See docs/notes/image-size.md.
 RUN GOOS=$TARGETOS GOARCH=$TARGETARCH ./build.sh build -ldflags="-s -w" -o /out/warden ./cmd/warden
 
 FROM ${BASE}

@@ -82,3 +82,5 @@ require (
 )
 
 tool quicsql.net/cmd/quicsql
+
+replace quicsql.net => ../quicsql

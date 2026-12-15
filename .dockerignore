@@ -2,6 +2,8 @@
 !warden/
 !image/
 !explorer/
+!quicsql/
 warden/**/*_test.go
+quicsql/**/*_test.go
 warden/explorer/dist/
 explorer/node_modules/

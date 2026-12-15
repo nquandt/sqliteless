@@ -11,8 +11,11 @@ this repository. Test files and `examples/` are counted apart.
 
 ## What runs today
 
-- `warden/go.mod` pins `quicsql.net v0.6.0`. The module proxy lists no newer
-  version (`go list -m -versions quicsql.net`).
+- Since #18, quicSQL is a copy in the repository, `quicsql/`, based on
+  `quicsql.net v0.6.0`; `warden/go.mod` points at it with a `replace`. See
+  "Decision" at the end. Until then `warden/go.mod` pinned `quicsql.net
+  v0.6.0` from the module proxy, which lists no newer version
+  (`go list -m -versions quicsql.net`).
 - The image builds quicSQL into the warden binary: `warden/cmd/warden/quicsql.go`
   (build tag `quicsql`) calls `quicsql.net/cli.Main`, and `warden/build.sh` makes
   that build link. One binary, but not one process: `serve.Run`
@@ -207,3 +210,34 @@ statement during the fence, is the trigger.
 Move to **C2** when the loopback hop or the config file itself causes a defect,
 or when B has happened anyway: once sqliteless owns `httpapi`, wiring it in
 directly costs little more.
+
+## Decision (#18): an in-repo copy, kept close to upstream
+
+#18 was the trigger above: Hrana's `affected_row_count` was 0 for any
+statement with `RETURNING` and wrong for DDL, a wrong result inside a Hrana
+stream that the gateway only passes through. It was not the first such defect
+(#8, #11), so sqliteless now carries quicSQL as a copy in `quicsql/`: option B,
+in a form that keeps the costs of B small.
+
+- **Same module path.** The copy keeps `quicsql.net`, its code and its tests;
+  `warden/go.mod` has `replace quicsql.net => ../quicsql`. Nothing is
+  renamed or published as a module of its own, so the quicSQL name is not
+  used for a different product, and the diff against upstream is only the
+  fixes.
+- **A divergence log.** `quicsql/SQLITELESS.md` lists every change from the
+  upstream release (D1, D2, …): files, defect, change, test, and its upstream
+  status, written so that each can go back to the quicSQL maintainers as an
+  issue or pull request. It also lists the upstream defects sqliteless only
+  works around (#8, #11). Modified files carry a notice (Apache 2.0 section
+  4(b)).
+- **Checked in CI.** `quicsql/upstream-diff.sh --check` diffs the copy
+  against the upstream release from the module proxy and fails on a changed
+  file that the log does not list or that lacks the notice. CI also runs the
+  copy's own tests.
+- **Taking a release** is a copy over the directory and a re-apply of the
+  open divergences; `SQLITELESS.md` has the steps.
+
+D1 is the #18 fix: on a pinned connection or transaction `engine.Run` reads
+`total_changes()` around the statement and reports `changes()` when it moved,
+0 otherwise, as libSQL/sqld do. `warden/serve/affected_quicsql_test.go` pins
+it.
