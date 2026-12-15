@@ -109,6 +109,10 @@ func NewGateway(ctx context.Context, o Options, upstream *url.URL, log *slog.Log
 	p.Transport = upstreamTransport()
 	p.FlushInterval = -1 // stream backups and long responses as they come
 	p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if o.Fence.Closed() { // quicSQL is stopping or gone: no answer was sent yet
+			refuse(w, stoppingMsg)
+			return
+		}
 		writeJSONErr(w, http.StatusBadGateway, "database not ready: "+err.Error())
 	}
 	g.upstream = p
@@ -165,6 +169,12 @@ var rootPaths = map[string]bool{
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if g.opts.Fence.Closed() {
+		// The replica is stopping: answer, then close the connection, so the
+		// client sends its next request on a new connection, which the
+		// gateway answers too, and not on one the stop closes under it.
+		w.Header().Set("Connection", "close")
+	}
 	if rootPaths[r.URL.Path] {
 		r = r.Clone(r.Context())
 		r.URL.Path, r.URL.RawPath = "/"+g.opts.DBName+r.URL.Path, ""
@@ -381,11 +391,41 @@ func randomToken() string {
 }
 
 // Run starts quicSQL on loopback and the gateway on o.Listen, and returns
-// when quicSQL exits. On ctx cancellation (SIGTERM) quicSQL gets SIGTERM and
-// the gateway keeps serving until it is gone, so in-flight requests finish.
+// when quicSQL exits. On ctx cancellation (SIGTERM) the fence closes, quicSQL
+// gets SIGTERM, and the gateway keeps serving until it is gone, so in-flight
+// requests finish.
 func Run(ctx context.Context, o Options, log *slog.Logger) error {
+	s, err := Start(ctx, o, log)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	return s.Wait()
+}
+
+// Server is quicSQL and the gateway in front of it (see Start).
+type Server struct {
+	ctx    context.Context
+	fence  *Fence
+	srv    *http.Server
+	cmd    *exec.Cmd
+	exited chan error
+}
+
+// Start starts the gateway on o.Listen and quicSQL on loopback. Wait waits for
+// quicSQL; Close stops the gateway.
+//
+// The gateway outlives quicSQL on purpose. Once the fence is closed it
+// answers every request itself if quicSQL cannot (503 with Retry-After), and
+// closes each connection after its answer. So a caller that still has work to
+// do after quicSQL exits (warden serve hands over, then lets the write gate
+// go) keeps answering clients until it calls Close, just before the process
+// exits. Closing the listener and the idle keep-alive connections earlier
+// made the clients' next requests fail with a reset or a refused connection
+// (issue #14).
+func Start(ctx context.Context, o Options, log *slog.Logger) (*Server, error) {
 	if o.ConfigFile != "" { // your own quicSQL config: no gateway
-		return Exec(o)
+		return nil, Exec(o)
 	}
 	public := o.Listen
 	o.Listen = o.internalListen()
@@ -400,51 +440,68 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 	}
 	cfg, err := Config(o)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	path := filepath.Join(os.TempDir(), "quicsql.yaml")
 	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
-		return err
+		return nil, err
+	}
+	bin, args, err := QuicSQL(path)
+	if err != nil {
+		return nil, err
 	}
 
 	ln, err := net.Listen("tcp", public)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	srv := &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = srv.Serve(ln) }()
+	s := &Server{ctx: ctx, fence: o.Fence, exited: make(chan error, 1),
+		srv: &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}}
+	go func() { _ = s.srv.Serve(ln) }()
 
-	bin, args, err := QuicSQL(path)
-	if err != nil {
-		return err
-	}
-	cmd := &exec.Cmd{Path: bin, Args: args}
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	s.cmd = &exec.Cmd{Path: bin, Args: args}
+	s.cmd.Stdout, s.cmd.Stderr = os.Stdout, os.Stderr
 	if lim := LimitsFor(o.MemoryLimit); lim.GoMemLimit > 0 && os.Getenv("GOMEMLIMIT") == "" {
-		cmd.Env = append(os.Environ(), fmt.Sprintf("GOMEMLIMIT=%d", lim.GoMemLimit))
+		s.cmd.Env = append(os.Environ(), fmt.Sprintf("GOMEMLIMIT=%d", lim.GoMemLimit))
 	}
-	if err := cmd.Start(); err != nil {
-		return err
+	if err := s.cmd.Start(); err != nil {
+		_ = s.srv.Close()
+		return nil, err
 	}
 	log.Info("serving", "listen", public, "mode", g.mode(), "explorer", o.Explorer != nil, "quicsql", o.Listen,
 		"memory_limit", o.MemoryLimit, "max_db_bytes", o.MaxDBBytes)
+	go func() { s.exited <- s.cmd.Wait() }()
+	return s, nil
+}
 
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+// Wait returns when quicSQL exits: nil after a stop on purpose (ctx
+// cancelled), else the reason. On ctx cancellation it closes the fence, so
+// new writes are refused at once (quicSQL's shutdown drain would hold them
+// for seconds and then reset the connection), and sends quicSQL SIGTERM. The
+// gateway keeps serving. Call Wait once.
+func (s *Server) Wait() error {
+	var err error
 	select {
-	case err = <-exited:
-	case <-ctx.Done():
-		// Refuse new writes at once: quicSQL's shutdown drain would hold them
-		// for seconds and then reset the connection.
-		o.Fence.Close(time.Second)
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		err = <-exited
+	case err = <-s.exited:
+	case <-s.ctx.Done():
+		s.fence.Close(time.Second)
+		_ = s.cmd.Process.Signal(syscall.SIGTERM)
+		err = <-s.exited
 	}
-	shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(shut)
-	if ctx.Err() != nil {
+	if s.ctx.Err() != nil {
 		return nil // stopped on purpose
 	}
 	return fmt.Errorf("quicsql exited: %v", err)
+}
+
+// Close stops the gateway: it stops accepting, closes idle connections, and
+// waits up to 5 s for the answers in progress. Call it last, after Wait and
+// just before the process exits. A nil *Server does nothing.
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.srv.Shutdown(shut)
 }

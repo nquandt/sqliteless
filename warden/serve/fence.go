@@ -35,6 +35,7 @@ import (
 const (
 	fenceRetryAfter = "2" // seconds; a new writer takes a few seconds to start
 	fenceMsg        = "this replica is handing over: writes are refused, retry (another replica takes over)"
+	stoppingMsg     = "this replica is stopping: the database did not answer, retry (another replica takes over)"
 )
 
 // Fence is the gateway's write fence. The zero value is open. A nil *Fence is
@@ -78,7 +79,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 	f.inflight.Add(-1)
 
 	if ep == "write" {
-		refuseFenced(w)
+		refuse(w, fenceMsg)
 		return
 	}
 	// Read the body to classify it, within quicSQL's own request cap.
@@ -93,7 +94,7 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !fencedAllows(ep, body) {
-		refuseFenced(w)
+		refuse(w, fenceMsg)
 		return
 	}
 	r = r.Clone(r.Context())
@@ -104,9 +105,9 @@ func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
 	g.proxy(w, r)
 }
 
-func refuseFenced(w http.ResponseWriter) {
+func refuse(w http.ResponseWriter, msg string) {
 	w.Header().Set("Retry-After", fenceRetryAfter)
-	writeJSONErr(w, http.StatusServiceUnavailable, fenceMsg)
+	writeJSONErr(w, http.StatusServiceUnavailable, msg)
 }
 
 // maxRequestBytes is quicSQL's request-body cap (its default with no memory limit).
