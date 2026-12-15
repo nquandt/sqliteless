@@ -9,6 +9,7 @@
 #   ./run.sh <sqlite|pg> all              rollout, crash, coldstart 10/100/1000
 #   ./run.sh sqlite failfast              writes under load, then a stop: refused fast with 503
 #   ./run.sh sqlite errors                SQLite errors reach the client through execute and batch
+#   ./run.sh sqlite import                warden import of a local file; refusals; --replace
 set -uo pipefail
 cd "$(dirname "$0")"
 TRACK=$1; SCEN=$2; ARG=${3:-}
@@ -226,6 +227,80 @@ scen_errors() {
   echo "$e" | grep -q '^{"pass":true'
 }
 
+# import (issue #16): a local SQLite file in WAL mode, with a -wal (the server
+# that wrote it was killed), imported into an empty prefix. An instance started
+# there has every table and row, and the source file is unchanged. A second
+# import is refused while the instance runs (lease) and after it stopped (not
+# empty). --replace puts the file's state back and keeps the old history,
+# which restores with the row written after the import.
+scen_import() {
+  [ "$TRACK" = sqlite ] || { echo "import: sqlite only" >&2; return 2; }
+  export RUN="$TRACK-import-$(date +%s)"
+  cleanup; replica_rm rc
+  docker volume rm vol-import >/dev/null 2>&1; docker volume create vol-import >/dev/null
+  local ilog="$OUT/$RUN-import.log"
+  imp() { # ARGS...   (warden import, as docs/setup.md runs it)
+    echo "== import $*" >> "$ilog"
+    # shellcheck disable=SC2046
+    docker run --rm --network $NET -v vol-import:/src $(common_env import) -e WARDEN_PREFIX="db/$RUN/app" \
+      sqliteless-sqlite import "$@" 2>> "$ilog"; }
+  sums() { docker run --rm -v vol-import:/src --entrypoint /busybox/sh sqliteless-sqlite -c \
+    'cd /src && /busybox/ls source.db* && /busybox/sha256sum source.db*'; }
+  served() { # NAME PORT FILE   (a plain server on a file in vol-import, no Blob)
+    docker run -d --name "$1" -p "$2:7775" -v vol-import:/src -e WARDEN_DB="/src/$3" -e SQLITELESS_OPEN=true \
+      sqliteless-sqlite serve >/dev/null
+    wait_until 30 sqlite_q "$2" "SELECT 1" || { log "$1 never served"; docker logs "$1" 2>&1 | tail -5 >&2; return 1; }; }
+  counts() { echo "$(count "$1" users)/$(count "$1" orders)/$(count "$1" notes)"; }
+
+  # The source: three tables and an index, written by a plain server, then killed.
+  # (quicSQL opens a file, it does not create one: an empty file is an empty database.)
+  docker run --rm -v vol-import:/src --entrypoint /busybox/touch sqliteless-sqlite /src/source.db
+  served rc $PB source.db || return 1
+  local s
+  for s in "CREATE TABLE users(id INTEGER PRIMARY KEY, name TEXT)" "CREATE INDEX users_name ON users(name)" \
+    "CREATE TABLE orders(id INTEGER PRIMARY KEY, user_id INT, total REAL)" "CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)" \
+    "INSERT INTO users(name) VALUES ('ann'), ('bob'), ('cy')" \
+    "WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c WHERE x < 250) INSERT INTO orders(user_id, total) SELECT x % 3 + 1, x * 1.5 FROM c" \
+    "INSERT INTO notes(body) VALUES ('hello')"; do
+    q $PB "$s" >/dev/null || { log "source: $s failed"; return 1; }
+  done
+  local want; want=$(counts $PB)
+  docker kill -s KILL rc >/dev/null; docker rm rc >/dev/null
+  local before; before=$(sums)
+  local wal=false; echo "$before" | grep -qx 'source.db-wal' && wal=true
+
+  imp /src/source.db || { log "import failed"; tail -5 "$ilog" >&2; return 1; }
+  local untouched=false; [ "$(sums)" = "$before" ] && untouched=true
+  local logged=false
+  grep -q 'name=users rows=3' "$ilog" && grep -q 'name=orders rows=250' "$ilog" && grep -q 'name=notes rows=1' "$ilog" && logged=true
+
+  local a; a=$(up ra $PA) || return 1
+  local got; got=$(counts $PA)
+  local held=false; imp /src/source.db || { tail -3 "$ilog" | grep -q "lease is held" && held=true; }
+  q $PA "INSERT INTO notes(body) VALUES ('after')" >/dev/null
+  replica_stop ra; replica_logs ra
+  local notempty=false; imp /src/source.db || { tail -3 "$ilog" | grep -q "is not empty" && notempty=true; }
+
+  imp --replace /src/source.db || { log "import --replace failed"; tail -5 "$ilog" >&2; return 1; }
+  local moved; moved=$(grep -o 'prefix=[^ ]*-replaced-[^ ]*' "$ilog" | tail -1 | cut -d= -f2)
+  local b; b=$(up rb $PB) || return 1
+  local replaced; replaced=$(counts $PB)
+  replica_logs rb; replica_rm rb
+  # shellcheck disable=SC2046
+  docker run --rm --network $NET -v vol-import:/src $(common_env restore) -e WARDEN_PREFIX="$moved" \
+    sqliteless-sqlite restore -o /src/old.db 2>> "$ilog" || { log "restore of $moved failed"; return 1; }
+  served rc $PB old.db || return 1
+  local old; old=$(counts $PB)
+  replica_rm rc
+
+  local ok=false
+  [ "$want" = 3/250/1 ] && [ "$got" = "$want" ] && [ $wal = true ] && [ $untouched = true ] && [ $logged = true ] &&
+    [ $held = true ] && [ $notempty = true ] && [ "$replaced" = 3/250/1 ] && [ "$old" = 3/250/2 ] && ok=true
+  record "{\"track\":\"$TRACK\",\"scenario\":\"import\",\"source\":\"$want\",\"source_wal\":$wal,\"instance\":\"$got\",\"source_untouched\":$untouched,\"counts_logged\":$logged,\"refused_while_running\":$held,\"refused_not_empty\":$notempty,\"after_replace\":\"$replaced\",\"old_history\":\"$old\",\"moved_to\":\"$moved\",\"ok\":$ok,\"a\":$a,\"b\":$b}"
+  cleanup; docker volume rm vol-import >/dev/null 2>&1
+  [ $ok = true ]
+}
+
 case "$SCEN" in
   rollout) scen_rollout ;;
   crash) scen_crash ;;
@@ -234,6 +309,7 @@ case "$SCEN" in
   pitr) scen_pitr ;;
   failfast) scen_failfast ;;
   errors) scen_errors ;;
+  import) scen_import ;;
   all)
     scen_rollout; scen_crash; scen_chain
     for mb in 10 100 1000; do scen_coldstart $mb; done ;;

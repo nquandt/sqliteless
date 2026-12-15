@@ -42,6 +42,9 @@ Azure Container Apps (Consumption plan + Blob).
   - `warden restore` writes the database as of an earlier time or TXID to a
     new file (and optionally a new blob prefix), without touching the live
     one: see [restore to a point in time](docs/setup.md#restore-to-a-point-in-time).
+  - `warden import <file>` makes an existing SQLite file the first state of
+    an empty database (it checks the file and refuses while an instance
+    runs): see [move an existing SQLite database in](docs/setup.md#move-an-existing-sqlite-database-in).
   - The same steps can run as an init container and a sidecar instead
     (`sqlite-init` / `sqlite-run`, see [Configuration](#configuration)).
 - **One writer.** The blob lease is the lock: max one replica, and a new

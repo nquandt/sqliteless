@@ -606,6 +606,115 @@ Precision: within the last minute or so, any transaction. Before that, the
 30-second boundary before the time, and a `--txid` that falls inside a
 30-second file fails with the nearest TXIDs it can restore.
 
+### Move an existing SQLite database in
+
+`warden import` makes a local SQLite file the first state of a sqliteless
+database. Run it once, before the app writes to sqliteless. It uses the same
+storage settings as `warden serve` (`AZURE_*`, `WARDEN_CONTAINER`,
+`WARDEN_PREFIX`).
+
+```text
+warden import [--replace] <file>
+```
+
+What it does, in order:
+
+1. Copies the file, and its `-wal` if there is one, to a private copy. It
+   only reads your file and never opens it with SQLite, so it never changes
+   it (a read-only mount is fine). Stop whatever writes the file first: a
+   copy taken during a write is not consistent.
+2. Folds the `-wal` into the copy and runs `PRAGMA integrity_check`. A file
+   that is not SQLite, or that fails the check, is refused.
+3. Takes the database's lease without breaking it. If an instance holds the
+   lease, the import is refused: stop the instance first. A crashed
+   instance's lease runs out within `WARDEN_LEASE_TTL` (15 s), and the
+   import waits that long before it gives up.
+4. Refuses if the database is not empty, unless `--replace`.
+5. Uploads the copy to Blob, the way a new database's first upload does, and
+   records it as the last handover. It answers only once Blob has it, so an
+   instance started right after restores it.
+6. Logs each table's row count (`msg=table name=... rows=...`). Compare them
+   with the source.
+
+**Empty** means: the prefix has no history at all, or its latest state has
+no tables, indexes, views or triggers (Litestream's own `_litestream_*`
+tables don't count). So a database that an instance started on but nobody
+wrote to counts as empty, and the usual order works: deploy, stop, import,
+start.
+
+**`--replace`** imports over a database that is not empty. Nothing is
+deleted for good: the import first copies the old history to
+`<prefix>-replaced-<UTC time>` (the import logs the name), then clears the
+prefix. Get the old data back with `WARDEN_PREFIX=<that prefix> warden restore`.
+An empty database's history is moved aside the same way. Delete the copy in
+the storage account when you no longer need it.
+
+**Why the instance must be stopped.** An import under a running writer would
+lose either the import or the writer's changes. So the import never breaks
+the lease, and while it runs it records a handover position that no restore
+can reach. An instance that starts during the import then refuses to start
+(`restored TXID ... is behind handoff TXID ffffffffffffffff`, or `no backup
+found, but a handoff ... exists`) instead of starting empty. It starts
+normally once the import is done. If an import fails after it changed Blob,
+the error says so; run it again.
+
+**Locally, with `docker compose`.** Stop the instance, import, start it:
+
+```bash
+docker compose stop sqlite
+docker compose run --rm -v "$PWD/app.db:/in/app.db:ro" sqlite import /in/app.db
+docker compose start sqlite
+```
+
+If the file has a `-wal` next to it, mount the directory instead
+(`-v "$PWD:/in:ro"`).
+
+**In Azure.** Shared-key access is off on the storage account, and
+`az containerapp exec` cannot upload a file into the container. Run warden
+on your machine instead, signed in with `az login`: warden uses Azure's
+default credential chain, which picks up the Azure CLI's sign-in. Your
+account needs **Storage Blob Data Contributor** on the storage account
+(being Owner is not enough for blob data):
+
+```bash
+az role assignment create --assignee "$(az ad signed-in-user show --query id -o tsv)" \
+  --role "Storage Blob Data Contributor" \
+  --scope "$(az storage account show -n <storage account> --query id -o tsv)"
+```
+
+The Azure CLI isn't in the image, so build warden itself (Go; quicSQL is not
+needed for an import):
+
+```bash
+cd warden && go build -o warden ./cmd/warden
+```
+
+Stop the app, so no replica holds the lease: deactivate its revision (or let
+it scale to zero with no traffic). Then import and start it again:
+
+```bash
+az containerapp revision list -n ca-sqliteless -g rg-sqliteless --query "[?properties.active].name" -o tsv
+az containerapp revision deactivate -n ca-sqliteless -g rg-sqliteless --revision <revision>
+AZURE_STORAGE_ACCOUNT=<storage account> WARDEN_PREFIX=db/sqliteless/app \
+  WARDEN_DB=/tmp/warden-import/app.db ./warden import ./app.db
+az containerapp revision activate -n ca-sqliteless -g rg-sqliteless --revision <revision>
+```
+
+If a replica still runs, the import says so and changes nothing. `WARDEN_DB`
+only says where the import keeps its working copy. With a service principal
+instead of `az login`, the image works too: pass `AZURE_TENANT_ID`,
+`AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` to `docker run ... import`.
+
+**From the app's own Litestream replica.** Restore it to a file with your
+Litestream, then import that file:
+
+```bash
+litestream restore -o app.db <your replica URL>
+```
+
+The restored file may hold Litestream's `_litestream_seq` and
+`_litestream_lock` tables; they are harmless.
+
 ### Durability: the upload interval, and what it costs
 
 **How writes reach Blob.** A write is acknowledged as soon as SQLite commits

@@ -53,6 +53,7 @@ Q_TIMEOUT=180 ./run.sh sqlite coldstart 1000        # slow seeding at small size
 ./run.sh pg rollout
 ./run.sh sqlite failfast   # writes during a stop: refused at once with 503
 ./run.sh sqlite errors     # SQLite errors reach @libsql/client (execute, batch)
+./run.sh sqlite import     # warden import: a WAL-mode file into an empty prefix; refusals; --replace
 ```
 
 Results append to `results/<track>.jsonl`; container logs go to `results/logs/`.

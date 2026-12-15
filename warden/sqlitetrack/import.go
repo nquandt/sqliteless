@@ -101,6 +101,7 @@ func (c Config) replicaFor(prefix string) litestream.ReplicaClient {
 // the lease. It returns once Blob has the imported state.
 func Import(ctx context.Context, c Config, r ImportRequest) (*ImportResult, error) {
 	res := &ImportResult{OldTables: -1}
+	_ = os.MkdirAll(filepath.Dir(c.DBPath), 0o755)
 	work, err := os.MkdirTemp(filepath.Dir(c.DBPath), ".warden-import-")
 	if err != nil {
 		work, err = os.MkdirTemp("", "warden-import-")
@@ -196,7 +197,6 @@ func Import(ctx context.Context, c Config, r ImportRequest) (*ImportResult, erro
 			restoreHandoff()
 			return nil, fmt.Errorf("keep the old history under %q: %w", res.MovedTo, err)
 		}
-		c.Log.Info("old history kept", "prefix", res.MovedTo, "files", len(files))
 		if err := rc.DeleteLTXFiles(ctx, files); err != nil {
 			return nil, fmt.Errorf("delete the old history at %q (a copy is under %q; run the import again): %w", c.Prefix, res.MovedTo, err)
 		}
