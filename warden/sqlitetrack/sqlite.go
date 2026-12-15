@@ -94,9 +94,32 @@ type Config struct {
 	// behind the gate.
 	Fence func()
 
+	// Several databases in one process (warden serve with
+	// SQLITELESS_DATABASES): one tracker per database.
+	//
+	// HealthMux, when set, takes this tracker's /health, /status and /ready
+	// at HealthPrefix (/<db>/health ...), in place of a listener of its own
+	// on HealthAddr.
+	HealthMux    *http.ServeMux
+	HealthPrefix string
+	// OnState, when set, is told each state change (serving, draining:...,
+	// handed-over, lost, failed) and its reason.
+	OnState func(state, reason string)
+	// SharedServer: the server (StopApp) serves other databases too, so a
+	// lease-break handover must not stop it. Run then keeps the write gate
+	// shut instead: the gate child holds the write lock until the server
+	// closes the database (when the process stops), so the server cannot
+	// commit a write after the handover position. If the gate did not close,
+	// Run returns an error, and the caller must stop the server.
+	SharedServer bool
+
 	// Test seams: the lease and the replica, in place of Azure Blob.
 	testLease   func(id string) (leaseOps, error)
 	testReplica litestream.ReplicaClient
+	// For warden import: the lease taken without a break, and the replica
+	// at any prefix.
+	testAcquire   func(ctx context.Context) (importLease, error)
+	testReplicaAt func(prefix string) litestream.ReplicaClient
 }
 
 // leaseOps is what Run needs of the lease: *lease.Held and its Client.
@@ -554,20 +577,33 @@ func Run(ctx context.Context, c Config) error {
 		state = "serving"
 		why   string // why this replica is no longer the writer
 	)
-	setState := func(s, reason string) { mu.Lock(); state, why = s, reason; mu.Unlock() }
+	setState := func(s, reason string) {
+		mu.Lock()
+		state, why = s, reason
+		mu.Unlock()
+		if c.OnState != nil {
+			c.OnState(s, reason)
+		}
+	}
+	if c.OnState != nil {
+		c.OnState(state, "")
+	}
 	getState := func() (string, string) { mu.Lock(); defer mu.Unlock(); return state, why }
 
 	mon, stopMon := startMonitor(c, db)
 	defer stopMon()
 
-	if c.HealthAddr != "" {
-		mux := http.NewServeMux()
+	if c.HealthAddr != "" || c.HealthMux != nil {
+		mux, at := http.NewServeMux(), ""
+		if c.HealthMux != nil {
+			mux, at = c.HealthMux, c.HealthPrefix
+		}
 		// /health is 200 only while this replica is the writer: it holds the
 		// lease, replicates, and the gate is open. From the first step of a
 		// handover (or a lost lease) on it is 503, with the reason in the body,
 		// so a probe or an app health check never sees a replica that can no
 		// longer write as healthy.
-		mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc(at+"/health", func(w http.ResponseWriter, r *http.Request) {
 			st, reason := getState()
 			closed := g.IsClosed()
 			writer := st == "serving" && !closed
@@ -591,24 +627,26 @@ func Run(ctx context.Context, c Config) error {
 		// replica share localhost): writes are only accepted while this
 		// sidecar holds the lease and replicates. During a handover, after a
 		// lost lease, or if the sidecar is down, ingress stops routing here.
-		mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc(at+"/status", func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(mon.Status())
 		})
-		mux.HandleFunc("/ready", func(w http.ResponseWriter, r *http.Request) {
+		mux.HandleFunc(at+"/ready", func(w http.ResponseWriter, r *http.Request) {
 			if st, _ := getState(); st != "serving" || g.IsClosed() {
 				http.Error(w, st, http.StatusServiceUnavailable)
 				return
 			}
 			_, _ = w.Write([]byte("ok\n"))
 		})
-		ln, err := net.Listen("tcp", c.HealthAddr)
-		if err != nil {
-			c.Log.Error("health listener", "addr", c.HealthAddr, "err", err)
-		} else {
-			srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-			go func() { _ = srv.Serve(ln) }()
-			defer srv.Close()
+		if c.HealthMux == nil { // else the caller serves the mux
+			ln, err := net.Listen("tcp", c.HealthAddr)
+			if err != nil {
+				c.Log.Error("health listener", "addr", c.HealthAddr, "err", err)
+			} else {
+				srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+				go func() { _ = srv.Serve(ln) }()
+				defer srv.Close()
+			}
 		}
 	}
 
@@ -710,6 +748,16 @@ func Run(ctx context.Context, c Config) error {
 			if err := handOver("lease-break"); err != nil {
 				release()
 				return err
+			}
+			if c.SharedServer {
+				// The server keeps serving other databases: keep the gate shut
+				// for as long as it has this one open.
+				if !g.IsClosed() {
+					return errors.New("handed over, but the write gate did not close: the server must stop")
+				}
+				g.detach(100 * time.Millisecond)
+				c.Log.Info("handed over after a lease break: the write gate stays shut until the server stops; the other databases keep serving")
+				return nil
 			}
 			if c.ExitAfterHandover {
 				// Another replica owns the database now. Staying up with the

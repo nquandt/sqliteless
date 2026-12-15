@@ -52,7 +52,9 @@ RES_MAIN="--cpus 0.25 --memory 512m" ./run.sh sqlite rollout   # replica size
 Q_TIMEOUT=180 ./run.sh sqlite coldstart 1000        # slow seeding at small sizes
 ./run.sh pg rollout
 ./run.sh sqlite failfast   # writes during a stop: refused at once with 503
+./run.sh sqlite keepalive  # as failfast, plus one keep-alive client: 503 until the exit, not resets
 ./run.sh sqlite errors     # SQLite errors reach @libsql/client (execute, batch)
+./run.sh sqlite import     # warden import: a WAL-mode file into an empty prefix; refusals; --replace
 ```
 
 Results append to `results/<track>.jsonl`; container logs go to `results/logs/`.
@@ -78,6 +80,13 @@ containers trust it through `SSL_CERT_DIR`.
   (15 s), restores, serves. Lost acknowledged writes = the durability window.
 - **chain**: A writes, stops; B restores and writes more, stops; C restores
   and must have everything (checks that a restored replica keeps replicating).
+- **multidb** (sqlite): one replica serves two databases (`SQLITELESS_DATABASES=one,two`),
+  each with its own token. Tokens do not cross (403), and one's tables are not
+  in two. B starts with `two` only: A hands over `two` alone and keeps serving
+  `one` (no failed request on `one`; `two` on A answers 503). C starts with
+  both: A and B hand over and exit by themselves. Every acknowledged write of
+  each database is on C. `restore --db` and `import --db` pick the database
+  (import is refused: the lease is held).
 - **pitr** (SQLite only): write A, note the time and the TXID, write B, then
   `warden restore` to each point: by time into a new prefix that a new
   replica starts from, by TXID into a file served on its own. Both copies must

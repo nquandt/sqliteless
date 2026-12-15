@@ -333,13 +333,29 @@ closes its write fence first. From that moment:
 - A transaction that is already open can still run its statements and
   commit. Requests on an open Hrana stream (with a baton) pass the fence.
 - A write that was already running finishes normally.
+- A request that quicSQL does not answer before it stops (for example a
+  write that waits behind the closed write gate) also gets `503` with
+  `Retry-After`, with the message `this replica is stopping: ...`. The
+  write gate holds every write from the start of the handover, so such a
+  write did not commit.
+- Each answer carries `Connection: close`: the gateway closes the
+  connection after it answers, so a client that keeps one connection (the
+  libSQL web client does) opens a new one for its next request.
 
-Then the replica stops, and for a moment connections fail (reset or
-refused) until ingress sends traffic to the new replica. Retry both with
-backoff: wait about `Retry-After`, then 1, 2, 4 s, up to 30 s in total.
-A write that failed with a reset may or may not have committed; make
-retried writes idempotent (`insert ... on conflict do nothing`, a client-made
-id) where that matters.
+The gateway answers like this until the process exits. Only a request that
+is on its way at that moment gets a reset (`ECONNRESET`, "socket hang up",
+`fetch failed`): its connection was not accepted, or not answered, before
+the process exited. That is the last millisecond or so of the stop; in the
+harness (`./run.sh sqlite keepalive`) a client writing in a loop on one
+connection gets hundreds of `503`s and then one reset. After the exit,
+connections fail (reset or refused) until ingress sends traffic to the new
+replica; how they fail depends on the platform's proxy.
+
+Retry `503`, resets and refused connections with backoff: wait about
+`Retry-After`, then 1, 2, 4 s, up to 30 s in total. A `503` is proof that
+the write did not commit. A reset is not: the write may or may not have
+committed. Make writes you retry after a reset idempotent
+(`insert ... on conflict do nothing`, a client-made id) where that matters.
 
 What counts as a write: any statement that is not `SELECT`, `VALUES`,
 `EXPLAIN`, `WITH ... SELECT`, a `PRAGMA` with no value, or `BEGIN`
@@ -605,6 +621,219 @@ Precision: within the last minute or so, any transaction. Before that, the
 30-second files: a `--timestamp` restore gives the state at the last
 30-second boundary before the time, and a `--txid` that falls inside a
 30-second file fails with the nearest TXIDs it can restore.
+
+### Move an existing SQLite database in
+
+`warden import` makes a local SQLite file the first state of a sqliteless
+database. Run it once, before the app writes to sqliteless. It uses the same
+storage settings as `warden serve` (`AZURE_*`, `WARDEN_CONTAINER`,
+`WARDEN_PREFIX`).
+
+```text
+warden import [--replace] <file>
+```
+
+What it does, in order:
+
+1. Copies the file, and its `-wal` if there is one, to a private copy. It
+   only reads your file and never opens it with SQLite, so it never changes
+   it (a read-only mount is fine). Stop whatever writes the file first: a
+   copy taken during a write is not consistent.
+2. Folds the `-wal` into the copy and runs `PRAGMA integrity_check`. A file
+   that is not SQLite, or that fails the check, is refused.
+3. Takes the database's lease without breaking it. If an instance holds the
+   lease, the import is refused: stop the instance first. A crashed
+   instance's lease runs out within `WARDEN_LEASE_TTL` (15 s), and the
+   import waits that long before it gives up.
+4. Refuses if the database is not empty, unless `--replace`.
+5. Uploads the copy to Blob, the way a new database's first upload does, and
+   records it as the last handover. It answers only once Blob has it, so an
+   instance started right after restores it.
+6. Logs each table's row count (`msg=table name=... rows=...`). Compare them
+   with the source.
+
+**Empty** means: the prefix has no history at all, or its latest state has
+no tables, indexes, views or triggers (Litestream's own `_litestream_*`
+tables don't count). So a database that an instance started on but nobody
+wrote to counts as empty, and the usual order works: deploy, stop, import,
+start.
+
+**`--replace`** imports over a database that is not empty. Nothing is
+deleted for good: the import first copies the old history to
+`<prefix>-replaced-<UTC time>` (the import logs the name), then clears the
+prefix. Get the old data back with `WARDEN_PREFIX=<that prefix> warden restore`.
+An empty database's history is moved aside the same way. Delete the copy in
+the storage account when you no longer need it.
+
+**Why the instance must be stopped.** An import under a running writer would
+lose either the import or the writer's changes. So the import never breaks
+the lease, and while it runs it records a handover position that no restore
+can reach. An instance that starts during the import then refuses to start
+(`restored TXID ... is behind handoff TXID ffffffffffffffff`, or `no backup
+found, but a handoff ... exists`) instead of starting empty. It starts
+normally once the import is done. If an import fails after it changed Blob,
+the error says so; run it again.
+
+**Locally, with `docker compose`.** Stop the instance, import, start it:
+
+```bash
+docker compose stop sqlite
+docker compose run --rm -v "$PWD/app.db:/in/app.db:ro" sqlite import /in/app.db
+docker compose start sqlite
+```
+
+If the file has a `-wal` next to it, mount the directory instead
+(`-v "$PWD:/in:ro"`).
+
+**In Azure.** Shared-key access is off on the storage account, and
+`az containerapp exec` cannot upload a file into the container. Run warden
+on your machine instead, signed in with `az login`: warden uses Azure's
+default credential chain, which picks up the Azure CLI's sign-in. Your
+account needs **Storage Blob Data Contributor** on the storage account
+(being Owner is not enough for blob data):
+
+```bash
+az role assignment create --assignee "$(az ad signed-in-user show --query id -o tsv)" \
+  --role "Storage Blob Data Contributor" \
+  --scope "$(az storage account show -n <storage account> --query id -o tsv)"
+```
+
+The Azure CLI isn't in the image, so build warden itself (Go; quicSQL is not
+needed for an import):
+
+```bash
+cd warden && go build -o warden ./cmd/warden
+```
+
+Stop the app, so no replica holds the lease: deactivate its revision (or let
+it scale to zero with no traffic). Then import and start it again:
+
+```bash
+az containerapp revision list -n ca-sqliteless -g rg-sqliteless --query "[?properties.active].name" -o tsv
+az containerapp revision deactivate -n ca-sqliteless -g rg-sqliteless --revision <revision>
+AZURE_STORAGE_ACCOUNT=<storage account> WARDEN_PREFIX=db/sqliteless/app \
+  WARDEN_DB=/tmp/warden-import/app.db ./warden import ./app.db
+az containerapp revision activate -n ca-sqliteless -g rg-sqliteless --revision <revision>
+```
+
+If a replica still runs, the import says so and changes nothing. `WARDEN_DB`
+only says where the import keeps its working copy. With a service principal
+instead of `az login`, the image works too: pass `AZURE_TENANT_ID`,
+`AZURE_CLIENT_ID` and `AZURE_CLIENT_SECRET` to `docker run ... import`.
+
+**From the app's own Litestream replica.** Restore it to a file with your
+Litestream, then import that file:
+
+```bash
+litestream restore -o app.db <your replica URL>
+```
+
+The restored file may hold Litestream's `_litestream_seq` and
+`_litestream_lock` tables; they are harmless.
+
+### Several databases in one deployment
+
+One deployment can serve several databases, one per app. Each has its own
+URL, tokens (or Entra roles), blob prefix, lease and restore history; they
+share the replica's CPU, memory and disk. A scaled-to-zero deployment wakes
+once for all of them, instead of one replica per app.
+
+List them in `SQLITELESS_DATABASES`, and give each its own tokens:
+
+```bash
+SQLITELESS_DATABASES=todo,notes
+SQLITELESS_TOKEN_TODO=<16+ chars>
+SQLITELESS_TOKEN_NOTES=<16+ chars>
+SQLITELESS_READ_TOKEN_NOTES=<16+ chars>   # optional
+```
+
+- **Names**: lowercase letters, digits and `-`, starting with a letter, at most
+  32 characters. A name is a URL path segment, a file name, a blob prefix and
+  part of a variable name (upper case, `-` as `_`: `todo-list` reads
+  `SQLITELESS_TOKEN_TODO_LIST`). quicSQL's endpoint names (`query`, `v2`,
+  `v3`, `export`, `backup`, `changeset`, `blob`, `changes`) are refused.
+- `SQLITELESS_DATABASES` replaces `SQLITELESS_DB`, `SQLITELESS_TOKEN` and
+  `SQLITELESS_READ_TOKEN`: set one form or the other. Every database needs
+  its own read-write token (unless `SQLITELESS_OPEN=true` and no token at
+  all), and no token may serve two databases. A bad setting stops the start
+  with a message that names it.
+- Without `SQLITELESS_DATABASES` nothing changes: one database, the same
+  variables, URLs and blob layout as before.
+
+**URLs.** Each database is at `/<name>/`:
+`https://<app>/todo/` for the todo app, `https://<app>/notes/` for the notes
+app. Use the full URL with the database and the trailing slash: with several
+databases, the short forms (`/v2/pipeline`, `/query` with no database) are
+refused with 404. A database's token works on that database only; on another
+one quicSQL answers 403. The gateway's own endpoints name the database with
+`?db=`: `GET /_sqliteless/status?db=todo`.
+
+**Entra.** The existing roles `Database.Read` and `Database.Write` still apply,
+to every database. For one database only, define and assign
+`Database.<name>.Read` and `Database.<name>.Write` (e.g. `Database.todo.Write`)
+on the same app registration. `SQLITELESS_TOKEN_<NAME>` must not be set in
+Entra mode.
+
+**Limits.** Each setting applies to each database: `SQLITELESS_MAX_SESSIONS`
+and `SQLITELESS_MAX_CONCURRENT_REQUESTS` count per database, and
+`SQLITELESS_MAX_DB_SIZE` caps each one (`SQLITELESS_MAX_DB_SIZE_<NAME>` sets
+one database's own cap). The transaction and statement timeouts are the same
+for all. Memory is shared: the replica's memory caps (results, requests,
+SQLite's heap) and the memory watchdog are for the whole replica, and the disk
+holds every database, so keep the size caps together to about half the disk.
+
+**Blob layout.** Database `<name>` lives beside `WARDEN_PREFIX`, at
+`<parent of WARDEN_PREFIX>/<name>`: with `WARDEN_PREFIX=db/myapp/app` the
+todo database is `db/myapp/todo` (its `ltx/` history, `lease` and
+`lease.handoff.json`). On the replica's disk it is `/data/todo/todo.db`. So a
+database named like the last part of `WARDEN_PREFIX` (`app` here) is the
+database a one-database deployment used: to add databases to a deployment,
+list its database first (`SQLITELESS_DATABASES=app,todo`) and give it its
+token as `SQLITELESS_TOKEN_APP`. Clients keep their URL (`/app/`).
+
+**Handovers.** A rollout replaces the whole replica: the new one takes every
+database's lease, the old one hands each over (fence, final upload, record,
+release) and exits once all are done. A lease break on one database only (an
+instance started with just that database) hands over that database alone:
+the replica keeps serving the others, and answers every request to the one
+it gave up with 503 and `Retry-After`. Its write gate stays shut until the
+replica stops, so no write can commit there after the handover. When every
+database has been handed over, the replica exits. A stop, a lost lease, the
+memory watchdog or a failed handover on any database hands over all of them
+and exits, as with one database.
+
+**Health.** On the health port, `/health` and `/ready` are for the replica:
+200 while every database it has not handed over is serving, and at least one
+is. A database being handed over, or with a lost lease, makes them 503. Each
+database has its own `/<name>/health`, `/<name>/ready` and `/<name>/status`.
+The Container Apps probes stay as they are.
+
+**Restore and import.** Name the database with `--db`, with the same settings
+as the deployment (`SQLITELESS_DATABASES`, `WARDEN_PREFIX`):
+
+```bash
+warden restore --db todo --list
+warden restore --db todo -o todo-before.db --timestamp 2026-12-14T09:30:00Z
+warden import --db notes notes.db
+```
+
+Or set `WARDEN_PREFIX` to the database's own prefix (`db/myapp/todo`) and
+leave `SQLITELESS_DATABASES` out. Either way only that database is read or
+written; an import is refused while the deployment runs (the database's
+lease is held), so stop it first, as with one database.
+
+**On Azure.** `DATABASES=todo,notes ./deploy/azure/deploy.sh` deploys them
+(it replaces `DATABASE_NAME`). With `AUTH=token` it generates a token per
+database and prints each once as `SQLITELESS_TOKEN_<NAME>=...`; pass them all
+again on a re-run, or they rotate. With `AUTH=entra`, `WRITERS` and `READERS`
+get the roles for every database; per-database roles you add to the app
+registration yourself.
+
+**Explorer.** It lists the databases; pick one at the top. In token mode it
+asks for that database's token.
+
+**Not supported**: several writers for one database, and the sidecar layout
+(`warden sqlite-init` / `sqlite-run`) with several databases.
 
 ### Durability: the upload interval, and what it costs
 

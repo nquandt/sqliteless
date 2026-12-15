@@ -42,6 +42,9 @@ Azure Container Apps (Consumption plan + Blob).
   - `warden restore` writes the database as of an earlier time or TXID to a
     new file (and optionally a new blob prefix), without touching the live
     one: see [restore to a point in time](docs/setup.md#restore-to-a-point-in-time).
+  - `warden import <file>` makes an existing SQLite file the first state of
+    an empty database (it checks the file and refuses while an instance
+    runs): see [move an existing SQLite database in](docs/setup.md#move-an-existing-sqlite-database-in).
   - The same steps can run as an init container and a sidecar instead
     (`sqlite-init` / `sqlite-run`, see [Configuration](#configuration)).
 - **One writer.** The blob lease is the lock: max one replica, and a new
@@ -208,6 +211,8 @@ Client notes:
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SQLITELESS_DB` | `app` | database name, the URL path |
+| `SQLITELESS_DATABASES` | | several databases in one deployment, e.g. `todo,notes`: each at `/<name>/`, with its own token, lease and blob prefix; replaces `SQLITELESS_DB`, `SQLITELESS_TOKEN` and `SQLITELESS_READ_TOKEN`; see [several databases](docs/setup.md#several-databases-in-one-deployment) |
+| `SQLITELESS_TOKEN_<NAME>` / `SQLITELESS_READ_TOKEN_<NAME>` | | with `SQLITELESS_DATABASES`: the tokens of database `<name>` (upper case, `-` as `_`: `todo-list` reads `SQLITELESS_TOKEN_TODO_LIST`) |
 | `SQLITELESS_TOKEN` | | read-write token (16+ chars); required unless `SQLITELESS_OPEN=true` |
 | `SQLITELESS_READ_TOKEN` | | optional read-only token |
 | `SQLITELESS_OPEN` | | `true` serves without auth when no token is set (local runs) |
@@ -218,8 +223,8 @@ Client notes:
 | `SQLITELESS_TX_IDLE_TIMEOUT` | `30s` | an open transaction idle this long is rolled back |
 | `SQLITELESS_MAX_TX_LIFETIME` | `5m` | a stream (and its transaction) ends this long after it opened, busy or not |
 | `SQLITELESS_STATEMENT_TIMEOUT` | `30s` | a request running longer fails with "statement timed out" |
-| `SQLITELESS_MAX_SESSIONS` | `64` | open streams (Hrana sessions) for the database; past it, a new one gets 503 |
-| `SQLITELESS_MAX_CONCURRENT_REQUESTS` | no cap | requests in flight for the database; past it, a new one gets 503 |
+| `SQLITELESS_MAX_SESSIONS` | `64` | open streams (Hrana sessions) for the database (each database, with several); past it, a new one gets 503 |
+| `SQLITELESS_MAX_CONCURRENT_REQUESTS` | no cap | requests in flight for the database (each database, with several); past it, a new one gets 503 |
 
 The last five are durations (`500ms`, `30s`, `2m`) or whole numbers, above
 zero; a bad value stops the start. See
@@ -241,15 +246,15 @@ them:
 | `AZURE_STORAGE_CONNECTION_STRING` | | instead of the two above: `AccountName`, `AccountKey` and `BlobEndpoint` (or `EndpointSuffix`) are read from it, for restore, replication and the lease; SAS connection strings are not supported |
 | `AZURE_BLOB_ENDPOINT` | `https://<account>.blob.core.windows.net/` | blob endpoint (overrides the connection string's) |
 | `WARDEN_CONTAINER` | `sqliteless` | blob container |
-| `WARDEN_PREFIX` | `db/default/app` | blob prefix for this database |
-| `WARDEN_DB` | `/data/app.db` | local database path |
+| `WARDEN_PREFIX` | `db/default/app` | blob prefix for this database; with `SQLITELESS_DATABASES` each database `<name>` lives beside it, at `<parent of WARDEN_PREFIX>/<name>` (`db/default/<name>`) |
+| `WARDEN_DB` | `/data/app.db` | local database path; with `SQLITELESS_DATABASES`, `<its directory>/<name>/<name>.db` |
 | `WARDEN_SYNC_INTERVAL` | `1s` | how often changes are uploaded to Blob: the most a hard crash can lose (handovers lose nothing); see [durability](docs/setup.md#durability-the-upload-interval-and-what-it-costs) |
 | `SQLITELESS_SNAPSHOT_RETENTION` | `24h` | how long the restore history in Blob is kept: a restore reaches back at least this minus `SQLITELESS_SNAPSHOT_INTERVAL`; see [restore to a point in time](docs/setup.md#restore-to-a-point-in-time) |
 | `SQLITELESS_SNAPSHOT_INTERVAL` | `24h` | how often a full snapshot is written to Blob (`24h`: the first check after 00:00 UTC) |
 | `WARDEN_DRAIN_WAIT` | `50s` | how long a stop waits for the hand-over |
 | `WARDEN_LEASE_TTL` / `WARDEN_LEASE_RENEW` | `15s` / `2s` | blob lease timing |
-| `WARDEN_HEALTH_ADDR` | `:7790` | `/health` (200 only while this replica is the writer; 503 with `state` and `reason` once it hands over or loses the lease), `/ready` (serving and writable), `/status` (size, disk, memory) |
-| `SQLITELESS_MAX_DB_SIZE` | | database size cap, e.g. `512Mi`: past it, writes that add data fail with "database or disk is full"; warnings from 80% (the Azure template sets it per size) |
+| `WARDEN_HEALTH_ADDR` | `:7790` | `/health` (200 only while this replica is the writer; 503 with `state` and `reason` once it hands over or loses the lease), `/ready` (serving and writable), `/status` (size, disk, memory). With several databases: `/health` and `/ready` for the replica, `/<name>/health`, `/<name>/ready` and `/<name>/status` per database |
+| `SQLITELESS_MAX_DB_SIZE` | | database size cap, e.g. `512Mi`: past it, writes that add data fail with "database or disk is full"; warnings from 80% (the Azure template sets it per size). With several databases it caps each one; `SQLITELESS_MAX_DB_SIZE_<NAME>` sets one database's own |
 | `SQLITELESS_MEMORY_LIMIT` | the container's (cgroup) | sizes quicSQL's result, request and export caps and SQLite's heap limit |
 | `WARDEN_MEMORY_RESTART_PERCENT` | `90` | hand over and exit (the platform restarts the container) when memory stays above this share of the limit for 3 s; `0` turns it off |
 | `WARDEN_EXIT_AFTER_HANDOVER` | `true` | after another replica breaks the lease: hand over, then exit with code 0 instead of waiting for a stop signal with writes fenced; after a lost lease, exit with an error. `false`: stay up (reads only) until stopped |

@@ -100,15 +100,31 @@ type Gateway struct {
 
 	// internal quicSQL bearer tokens (Entra mode), random per process
 	writeToken, readToken string
+
+	// dbs are the several databases by name (Options.Databases); nil with one.
+	dbs map[string]*Database
 }
 
 // NewGateway builds the handler. upstream is quicSQL's loopback URL.
 func NewGateway(ctx context.Context, o Options, upstream *url.URL, log *slog.Logger) *Gateway {
 	g := &Gateway{opts: o, log: log}
+	if o.Multi() {
+		g.dbs = map[string]*Database{}
+		for _, d := range o.Databases {
+			g.dbs[d.Name] = &d
+			if d.Token != "" || d.ReadToken != "" {
+				g.opts.Open = false // a token always means auth (see Config)
+			}
+		}
+	}
 	p := httputil.NewSingleHostReverseProxy(upstream)
 	p.Transport = upstreamTransport()
 	p.FlushInterval = -1 // stream backups and long responses as they come
 	p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
+		if g.fenceFor(r.URL.Path).Closed() { // quicSQL is stopping or gone: no answer was sent yet
+			refuse(w, stoppingMsg)
+			return
+		}
 		writeJSONErr(w, http.StatusBadGateway, "database not ready: "+err.Error())
 	}
 	g.upstream = p
@@ -165,26 +181,21 @@ var rootPaths = map[string]bool{
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if g.dbs != nil {
+		g.serveMulti(w, r)
+		return
+	}
+	if g.opts.Fence.Closed() {
+		// The replica is stopping: answer, then close the connection, so the
+		// client sends its next request on a new connection, which the
+		// gateway answers too, and not on one the stop closes under it.
+		w.Header().Set("Connection", "close")
+	}
 	if rootPaths[r.URL.Path] {
 		r = r.Clone(r.Context())
 		r.URL.Path, r.URL.RawPath = "/"+g.opts.DBName+r.URL.Path, ""
 	}
-	switch {
-	case r.URL.Path == "/_explorer":
-		http.Redirect(w, r, explorerPrefix, http.StatusMovedPermanently)
-		return
-	case strings.HasPrefix(r.URL.Path, explorerPrefix):
-		if g.explorer == nil {
-			writeJSONErr(w, http.StatusNotFound, "the explorer is turned off (SQLITELESS_EXPLORER=true turns it on)")
-			return
-		}
-		g.explorer.ServeHTTP(w, r)
-		return
-	case r.URL.Path == configPath:
-		g.serveConfig(w)
-		return
-	case r.URL.Path == "/_health":
-		g.proxy(w, r)
+	if g.serveOwn(w, r) {
 		return
 	}
 
@@ -236,6 +247,28 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.forward(w, r)
 }
 
+// serveOwn answers the gateway's own paths (the explorer, its config, and
+// quicSQL's /_health), and reports whether r was one.
+func (g *Gateway) serveOwn(w http.ResponseWriter, r *http.Request) bool {
+	switch {
+	case r.URL.Path == "/_explorer":
+		http.Redirect(w, r, explorerPrefix, http.StatusMovedPermanently)
+	case strings.HasPrefix(r.URL.Path, explorerPrefix):
+		if g.explorer == nil {
+			writeJSONErr(w, http.StatusNotFound, "the explorer is turned off (SQLITELESS_EXPLORER=true turns it on)")
+			return true
+		}
+		g.explorer.ServeHTTP(w, r)
+	case r.URL.Path == configPath:
+		g.serveConfig(w)
+	case r.URL.Path == "/_health":
+		g.proxy(w, r)
+	default:
+		return false
+	}
+	return true
+}
+
 // tokenOK reports whether the request carries the read-write or read-only token.
 func (g *Gateway) tokenOK(r *http.Request) bool {
 	raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -253,7 +286,11 @@ func (g *Gateway) tokenOK(r *http.Request) bool {
 // serveStatus relays warden's /status (size, disk and memory against their
 // limits) from the health port.
 func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
-	u := g.opts.StatusURL
+	g.relayStatus(w, r, g.opts.StatusURL)
+}
+
+// relayStatus relays the status at u (default warden's /status).
+func (g *Gateway) relayStatus(w http.ResponseWriter, r *http.Request, u string) {
 	if u == "" {
 		u = "http://127.0.0.1:7790/status"
 	}
@@ -318,7 +355,7 @@ func (g *Gateway) mode() string {
 	switch {
 	case g.opts.Entra != nil:
 		return "entra"
-	case g.opts.Token != "":
+	case g.opts.Token != "" || (g.dbs != nil && !g.opts.Open):
 		return "token"
 	default:
 		return "open"
@@ -328,6 +365,10 @@ func (g *Gateway) mode() string {
 // serveConfig tells the explorer how to sign in. Nothing here is secret.
 func (g *Gateway) serveConfig(w http.ResponseWriter) {
 	cfg := map[string]any{"mode": g.mode(), "database": g.opts.DBName}
+	if g.dbs != nil {
+		cfg["database"] = g.opts.Databases[0].Name
+		cfg["databases"] = g.opts.DatabaseList()
+	}
 	if e := g.opts.Entra; e != nil {
 		cfg["clientId"] = e.ClientID
 		cfg["tenantId"] = e.TenantID
@@ -381,70 +422,132 @@ func randomToken() string {
 }
 
 // Run starts quicSQL on loopback and the gateway on o.Listen, and returns
-// when quicSQL exits. On ctx cancellation (SIGTERM) quicSQL gets SIGTERM and
-// the gateway keeps serving until it is gone, so in-flight requests finish.
+// when quicSQL exits. On ctx cancellation (SIGTERM) the fence closes, quicSQL
+// gets SIGTERM, and the gateway keeps serving until it is gone, so in-flight
+// requests finish.
 func Run(ctx context.Context, o Options, log *slog.Logger) error {
+	s, err := Start(ctx, o, log)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	return s.Wait()
+}
+
+// Server is quicSQL and the gateway in front of it (see Start).
+type Server struct {
+	ctx    context.Context
+	fences []*Fence
+	srv    *http.Server
+	cmd    *exec.Cmd
+	exited chan error
+}
+
+// Start starts the gateway on o.Listen and quicSQL on loopback. Wait waits for
+// quicSQL; Close stops the gateway.
+//
+// The gateway outlives quicSQL on purpose. Once the fence is closed it
+// answers every request itself if quicSQL cannot (503 with Retry-After), and
+// closes each connection after its answer. So a caller that still has work to
+// do after quicSQL exits (warden serve hands over, then lets the write gate
+// go) keeps answering clients until it calls Close, just before the process
+// exits. Closing the listener and the idle keep-alive connections earlier
+// made the clients' next requests fail with a reset or a refused connection
+// (issue #14).
+func Start(ctx context.Context, o Options, log *slog.Logger) (*Server, error) {
 	if o.ConfigFile != "" { // your own quicSQL config: no gateway
-		return Exec(o)
+		return nil, Exec(o)
 	}
 	public := o.Listen
 	o.Listen = o.internalListen()
 	if o.Fence == nil {
 		o.Fence = &Fence{}
 	}
+	fences := []*Fence{o.Fence}
+	if o.Multi() {
+		o.Databases = slices.Clone(o.Databases)
+		fences = nil
+		for i := range o.Databases {
+			d := &o.Databases[i]
+			if d.Fence == nil {
+				d.Fence = &Fence{}
+			}
+			fences = append(fences, d.Fence)
+			if o.Entra != nil { // the gateway's own tokens for each database
+				d.Token, d.ReadToken = randomToken(), randomToken()
+			}
+		}
+	}
 
 	g := NewGateway(context.WithoutCancel(ctx), o, &url.URL{Scheme: "http", Host: o.Listen}, log)
-	if o.Entra != nil {
+	if o.Entra != nil && !o.Multi() {
 		g.writeToken, g.readToken = randomToken(), randomToken()
 		o.Token, o.ReadToken = g.writeToken, g.readToken
 	}
 	cfg, err := Config(o)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	path := filepath.Join(os.TempDir(), "quicsql.yaml")
 	if err := os.WriteFile(path, []byte(cfg), 0o600); err != nil {
-		return err
+		return nil, err
+	}
+	bin, args, err := QuicSQL(path)
+	if err != nil {
+		return nil, err
 	}
 
 	ln, err := net.Listen("tcp", public)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	srv := &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}
-	go func() { _ = srv.Serve(ln) }()
+	s := &Server{ctx: ctx, fences: fences, exited: make(chan error, 1),
+		srv: &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}}
+	go func() { _ = s.srv.Serve(ln) }()
 
-	bin, args, err := QuicSQL(path)
-	if err != nil {
-		return err
-	}
-	cmd := &exec.Cmd{Path: bin, Args: args}
-	cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+	s.cmd = &exec.Cmd{Path: bin, Args: args}
+	s.cmd.Stdout, s.cmd.Stderr = os.Stdout, os.Stderr
 	if lim := LimitsFor(o.MemoryLimit); lim.GoMemLimit > 0 && os.Getenv("GOMEMLIMIT") == "" {
-		cmd.Env = append(os.Environ(), fmt.Sprintf("GOMEMLIMIT=%d", lim.GoMemLimit))
+		s.cmd.Env = append(os.Environ(), fmt.Sprintf("GOMEMLIMIT=%d", lim.GoMemLimit))
 	}
-	if err := cmd.Start(); err != nil {
-		return err
+	if err := s.cmd.Start(); err != nil {
+		_ = s.srv.Close()
+		return nil, err
 	}
 	log.Info("serving", "listen", public, "mode", g.mode(), "explorer", o.Explorer != nil, "quicsql", o.Listen,
 		"memory_limit", o.MemoryLimit, "max_db_bytes", o.MaxDBBytes)
+	go func() { s.exited <- s.cmd.Wait() }()
+	return s, nil
+}
 
-	exited := make(chan error, 1)
-	go func() { exited <- cmd.Wait() }()
+// Wait returns when quicSQL exits: nil after a stop on purpose (ctx
+// cancelled), else the reason. On ctx cancellation it closes the fence, so
+// new writes are refused at once (quicSQL's shutdown drain would hold them
+// for seconds and then reset the connection), and sends quicSQL SIGTERM. The
+// gateway keeps serving. Call Wait once.
+func (s *Server) Wait() error {
+	var err error
 	select {
-	case err = <-exited:
-	case <-ctx.Done():
-		// Refuse new writes at once: quicSQL's shutdown drain would hold them
-		// for seconds and then reset the connection.
-		o.Fence.Close(time.Second)
-		_ = cmd.Process.Signal(syscall.SIGTERM)
-		err = <-exited
+	case err = <-s.exited:
+	case <-s.ctx.Done():
+		closeAll(s.fences, time.Second)
+		_ = s.cmd.Process.Signal(syscall.SIGTERM)
+		err = <-s.exited
 	}
-	shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = srv.Shutdown(shut)
-	if ctx.Err() != nil {
+	if s.ctx.Err() != nil {
 		return nil // stopped on purpose
 	}
 	return fmt.Errorf("quicsql exited: %v", err)
+}
+
+// Close stops the gateway: it stops accepting, closes idle connections, and
+// waits up to 5 s for the answers in progress. Call it last, after Wait and
+// just before the process exits. A nil *Server does nothing.
+func (s *Server) Close() {
+	if s == nil {
+		return
+	}
+	shut, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = s.srv.Shutdown(shut)
 }

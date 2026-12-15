@@ -11,6 +11,13 @@
 //	                                point-in-time copy; reads the live prefix
 //	                                only (no lease, no writes there)
 //	warden restore --list           what the history holds
+//	warden restore|import --db <name> ...
+//	                                with several databases (SQLITELESS_DATABASES):
+//	                                the database to restore or import into
+//	warden import [--replace] <file>
+//	                                a local SQLite file becomes the first
+//	                                state of the database (no instance may
+//	                                run on the prefix meanwhile)
 //
 //	warden quicsql --config <file>  quicSQL itself, when built in (build.sh)
 //
@@ -78,7 +85,7 @@ var quicsqlMain func()
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: warden serve|sqlite-init|sqlite-run|restore")
+		fmt.Fprintln(os.Stderr, "usage: warden serve|sqlite-init|sqlite-run|restore|import")
 		os.Exit(2)
 	}
 	if os.Args[1] == "quicsql" && quicsqlMain != nil {
@@ -123,7 +130,7 @@ func main() {
 		conn = fmt.Sprintf("DefaultEndpointsProtocol=%s;AccountName=%s;AccountKey=%s;BlobEndpoint=%s;",
 			strings.SplitN(endpoint, ":", 2)[0], account, key, endpoint)
 	}
-	if account == "" && conn == "" && (os.Args[1] == "sqlite-init" || os.Args[1] == "sqlite-run" || os.Args[1] == "restore") {
+	if account == "" && conn == "" && (os.Args[1] == "sqlite-init" || os.Args[1] == "sqlite-run" || os.Args[1] == "restore" || os.Args[1] == "import") {
 		fmt.Fprintln(os.Stderr, "warden: set AZURE_STORAGE_ACCOUNT (and AZURE_STORAGE_KEY, or use a managed identity)")
 		os.Exit(2)
 	}
@@ -179,23 +186,44 @@ func main() {
 		}
 	}
 
+	// Several databases (SQLITELESS_DATABASES), or nil: one, as always.
+	names := databaseNames()
+
 	var err error
 	switch os.Args[1] {
 	case "serve":
 		o := serveOptions(log)
 		o.MemoryLimit, o.MaxDBBytes = memLimit, maxDB
-		if account == "" && conn == "" {
+		if names != nil {
+			multiServeOptions(&o, names)
+		}
+		switch {
+		case account == "" && conn == "":
 			// Server only: the sidecar layout (or a local file with no Blob).
 			err = serve.Run(ctx, o, log)
-		} else {
+		case names != nil:
+			err = runMany(ctx, o, sqliteConfig(), log)
+		default:
 			// Single container: restore, serve, replicate, hand over.
 			err = runAll(ctx, o, sqliteConfig(), log)
 		}
-	case "restore":
-		err = restoreCmd(ctx, sqliteConfig(), os.Args[2:])
+	case "restore", "import":
+		c, args, perr := pickDB(sqliteConfig(), names, os.Args[2:])
+		switch {
+		case perr != nil:
+			err = perr
+		case os.Args[1] == "restore":
+			err = restoreCmd(ctx, c, args)
+		default:
+			err = importCmd(ctx, c, args)
+		}
 	case "sqlite-gate":
 		err = sqlitetrack.HoldGate(os.Args[2])
 	case "sqlite-init", "sqlite-run":
+		if names != nil {
+			err = fmt.Errorf("%s: several databases (%s) run in one container only (warden serve)", os.Args[1], serve.EnvDatabases)
+			break
+		}
 		c := sqliteConfig()
 		if os.Args[1] == "sqlite-init" {
 			err = sqlitetrack.Init(ctx, c)
@@ -264,7 +292,8 @@ func serveOptions(log *slog.Logger) serve.Options {
 //     server, and let the gate go.
 //
 // The server runs on its own context, so it keeps answering reads while the
-// tracker hands over; the tracker stops it (StopApp) before releasing the gate.
+// tracker hands over; the tracker stops quicSQL (StopApp) before releasing the
+// gate. The gateway stops last, when runAll returns.
 // If the server dies on its own, the tracker hands over and the process exits
 // with an error, so the platform restarts the replica. After a lease-break
 // handover (WARDEN_EXIT_AFTER_HANDOVER) the tracker stops the server and
@@ -285,10 +314,15 @@ func runAll(ctx context.Context, o serve.Options, c sqlitetrack.Config, log *slo
 	sctx, stopServe := context.WithCancel(context.Background())
 	defer stopServe()
 	serveDone := make(chan struct{})
-	var serveErr error
 	var serverDied atomic.Bool
+	// The gateway outlives quicSQL: it answers clients (503 once the fence is
+	// closed) until runAll returns, just before the process exits.
+	srv, serveErr := serve.Start(sctx, o, log)
+	defer srv.Close()
 	go func() {
-		serveErr = serve.Run(sctx, o, log)
+		if serveErr == nil {
+			serveErr = srv.Wait()
+		}
 		close(serveDone)
 	}()
 

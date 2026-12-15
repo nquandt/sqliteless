@@ -62,6 +62,17 @@ Tell the user in two or three lines what you're about to add, then go ahead.
    `{"columns":["1"],"rows":[[1]],...}` means it's up. The first start
    creates an empty database. If it doesn't answer within a minute,
    `docker compose logs sqlite` says why.
+4. If the app already has a SQLite file with data the user wants to keep,
+   import it once, before the app writes to sqliteless (only read, never
+   changed; refused if the sqliteless database already has tables):
+
+   ```bash
+   docker compose stop sqlite
+   docker compose run --rm -v "$PWD:/in:ro" sqlite import /in/<file>.db
+   docker compose start sqlite
+   ```
+
+   It logs each table's row count; compare them with the file.
 
 ## 3. Connect the app
 
@@ -113,8 +124,12 @@ resource group and region with the user before running anything.
   settings or an untracked `.env`.
 - Don't run `docker compose down -v` or delete Azure resources without the
   user asking: they hold the data.
-- One sqliteless deployment is one database with one writer. Several app
-  instances can share it. Keep transactions short.
+- One sqliteless deployment is one database with one writer, or several
+  databases (`SQLITELESS_DATABASES=a,b`, each at `/<name>/` with its own
+  `SQLITELESS_TOKEN_<NAME>`, lease and history; one writer each). Several app
+  instances can share a database. Keep transactions short. Give each app its
+  own database (separate schemas, migrations and tokens) rather than sharing
+  one.
 - Limits to mention when they matter: databases up to a few GB (512 MiB cap
   at the default Azure size, `xsmall`); a single result is capped (`"truncated":
   true`), so page through big tables with `limit`/`offset`; a hard crash in

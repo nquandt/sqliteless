@@ -7,7 +7,8 @@
 //
 // target-file holds a base URL (sqlite: http://127.0.0.1:17775/app/) or a
 // Postgres URL. Runs until SIGTERM/SIGINT, then writes <out-prefix>.acks
-// (one "id ms" per line) and <out-prefix>.json (summary).
+// (one "id ms" per line) and <out-prefix>.json (summary). AUTH_TOKEN, if set,
+// is the sqlite bearer token.
 import fs from "node:fs";
 import { createClient } from "@libsql/client";
 import pg from "pg";
@@ -35,7 +36,7 @@ async function connect(t) {
     await withTimeout(c.connect());
     client = c;
   } else {
-    client = createClient({ url: t });
+    client = createClient({ url: t, authToken: process.env.AUTH_TOKEN || undefined });
   }
 }
 

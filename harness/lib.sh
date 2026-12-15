@@ -63,8 +63,10 @@ pod_up() { # NAME HOSTPORT CONTAINERPORT
 
 # ---------- SQLite track (quicSQL + warden + Litestream) ----------
 
+# Q_DB (default app) and Q_TOKEN (default none) pick the database and token.
 sqlite_q() { # HOSTPORT SQL
-  curl -sf -m "${Q_TIMEOUT:-5}" "http://127.0.0.1:$1/app/query" -d "{\"sql\":\"$2\"}"
+  curl -sf -m "${Q_TIMEOUT:-5}" ${Q_TOKEN:+-H "Authorization: Bearer $Q_TOKEN"} \
+    "http://127.0.0.1:$1/${Q_DB:-app}/query" -d "{\"sql\":\"$2\"}"
 }
 
 # LAYOUT=single (default): one container runs `warden serve` with Blob set,

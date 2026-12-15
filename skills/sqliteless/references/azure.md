@@ -57,8 +57,12 @@ curl -s -H "Authorization: Bearer $DATABASE_TOKEN" "${DATABASE_URL}query" -d '{"
 
 - The app's code doesn't change: only `DATABASE_URL` and `DATABASE_TOKEN`.
 - The Azure database starts empty; the app's startup schema creates the
-  tables. Moving existing local rows isn't automated: export them with the
-  app, or re-create test data.
+  tables. To bring an existing SQLite file in (the local database, or one
+  restored from the app's own Litestream replica), use `warden import` once,
+  with the app stopped: see "Move an existing SQLite database in" in
+  docs/setup.md, section 6. Shared-key access is off, so it runs on the
+  user's machine signed in with `az login` (Storage Blob Data Contributor
+  on the storage account).
 - Hosting the app itself is up to the user (Container Apps, App Service,
   Static Web Apps + API, anywhere with HTTPS out). On Container Apps, store
   the token as a secret and reference it from the `DATABASE_TOKEN` env var.
@@ -73,6 +77,7 @@ curl -s -H "Authorization: Bearer $DATABASE_TOKEN" "${DATABASE_URL}query" -d '{"
 | `MIN_REPLICAS=1` | always warm, no cold start, billed all the time |
 | `AUTH=entra` | Microsoft Entra ID tokens and app roles instead of a shared token; apps use their managed identity (`WRITERS=<client id>`). See docs/setup.md, section 4 |
 | `HISTORY_RETENTION=192h` | how long Blob keeps the restore history (default `24h`, which just after the daily snapshot reaches back almost nothing); a restore reaches back this minus 24 h |
+| `DATABASES=todo,notes` | several databases in one deployment (one per app), each at `https://<app>/<db>/` with its own token (`SQLITELESS_TOKEN_<DB>`, generated and printed once if unset); pass them all again on a re-run. See "Several databases in one deployment" in docs/setup.md |
 | `DATABASE_PREFIX=db/<name>/app-r1` | start from a copy made with `warden restore --to-prefix`; keep it set on later deploys |
 
 To go back to an earlier state (a bad write or migration), use
