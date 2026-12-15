@@ -207,3 +207,25 @@ statement during the fence, is the trigger.
 Move to **C2** when the loopback hop or the config file itself causes a defect,
 or when B has happened anyway: once sqliteless owns `httpapi`, wiring it in
 directly costs little more.
+
+## Build-time patches (#18)
+
+#18 is such a defect: Hrana's `affected_row_count` was 0 for any statement
+with `RETURNING` (quicSQL reads it through `database/sql` rows, which carry no
+`sqlite3_changes()`), and DDL reported the count of the INSERT/UPDATE/DELETE
+before it (`sqlite3_changes()` keeps its value across DDL). The gateway cannot
+fix a count inside a pipeline response, so the fix is a patch to quicSQL,
+smaller than a fork: `warden/patches/quicsql-*.patch`, applied by
+`warden/build.sh` to a copy of the pinned module (the image build and
+`./build.sh test` both use it). `quicsql-affected-rows.patch` changes
+`engine.Run` only: on a connection-pinned `*sql.Conn` or `*sql.Tx` (every Hrana
+stream) it reads `total_changes()` before and after the statement and reports
+`changes()` when it moved, 0 otherwise. Two extra in-process `SELECT`s per
+statement that can write; plain reads skip them. The native `/query` endpoint
+on the pool (`*sql.DB`) keeps the driver's count.
+
+The patched file carries a notice that it was modified (Apache 2.0 section
+4(b)). The module path and name stay quicSQL's, since nothing is
+redistributed as a separate module. A patch that no longer applies fails the
+build with its name; drop it once a quicSQL release has the fix.
+`warden/serve/affected_quicsql_test.go` pins the behavior.
