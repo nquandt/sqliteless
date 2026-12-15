@@ -55,6 +55,14 @@ type Options struct {
 	// fence.go). The tracker closes it when a handover starts. Nil: Run makes
 	// one, closed when Run is stopped.
 	Fence *Fence
+
+	// Databases, when set, are the several databases this deployment serves
+	// (SQLITELESS_DATABASES), each at /<name>/; DBName, DBPath, Token,
+	// ReadToken and Fence are then unused. Empty: the one database above.
+	Databases []Database
+	// DataDir is quicSQL's data_dir with several databases (default: the
+	// parent of the first database's directory).
+	DataDir string
 }
 
 // Limits are the quicSQL caps derived from MemoryLimit (zero: quicSQL defaults).
@@ -184,6 +192,22 @@ var nameRE = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
 
 // Config renders the quicSQL YAML for o.
 func Config(o Options) (string, error) {
+	if o.Multi() {
+		if err := checkMulti(o); err != nil {
+			return "", err
+		}
+		if o.Entra != nil && (o.Entra.ClientID == "" || o.Entra.TenantID == "") {
+			return "", errors.New("Entra mode needs SQLITELESS_ENTRA_CLIENT_ID and SQLITELESS_ENTRA_TENANT_ID")
+		}
+		if o.Entra != nil {
+			o.Open = false
+		}
+		dir := o.DataDir
+		if dir == "" {
+			dir = filepath.Dir(filepath.Dir(o.Databases[0].Path))
+		}
+		return render(o, dir, o.Databases), nil
+	}
 	if !nameRE.MatchString(o.DBName) {
 		return "", fmt.Errorf("database name %q: use lowercase letters, digits, - and _", o.DBName)
 	}
@@ -206,45 +230,65 @@ func Config(o Options) (string, error) {
 			return "", errors.New("tokens must be at least 16 characters and must not start with st_")
 		}
 	}
+	one := Database{Name: o.DBName, Path: o.DBPath, Token: o.Token, ReadToken: o.ReadToken}
+	return render(o, filepath.Dir(o.DBPath), []Database{one}), nil
+}
 
+// render writes the config of checked options: dbs is the one database of a
+// single-database deployment, or all of them.
+func render(o Options, dataDir string, dbs []Database) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "server:\n  data_dir: %s\n", q(filepath.Dir(o.DBPath)))
+	fmt.Fprintf(&b, "server:\n  data_dir: %s\n", q(dataDir))
 	if o.Open {
 		fmt.Fprintf(&b, "listeners:\n  - {name: h1, transport: h1, address: %s}\n", q(o.Listen))
 	} else {
 		fmt.Fprintf(&b, "listeners:\n  - {name: h1, transport: h1, address: %s, auth: [bearer]}\n", q(o.Listen))
 		b.WriteString("auth:\n  principals:\n")
-		fmt.Fprintf(&b, "    - {name: app, methods: [{bearer: {token_hash: %s}}]}\n", q(hash(o.Token)))
-		if o.ReadToken != "" {
-			fmt.Fprintf(&b, "    - {name: reader, methods: [{bearer: {token_hash: %s}}]}\n", q(hash(o.ReadToken)))
+		for _, d := range dbs {
+			rw, ro := principals(o, d.Name)
+			fmt.Fprintf(&b, "    - {name: %s, methods: [{bearer: {token_hash: %s}}]}\n", rw, q(hash(d.Token)))
+			if d.ReadToken != "" {
+				fmt.Fprintf(&b, "    - {name: %s, methods: [{bearer: {token_hash: %s}}]}\n", ro, q(hash(d.ReadToken)))
+			}
 		}
 	}
 	b.WriteString("databases:\n")
-	fmt.Fprintf(&b, "  - name: %s\n    backend: file\n    path: %s\n", o.DBName, q(o.DBPath))
-	// rw: never create an empty file; the init container restores it first.
-	b.WriteString("    mode: rw\n    pragmas_preset: recommended\n")
 	lim := LimitsFor(o.MemoryLimit)
-	var pragmas []string
-	if lim.SQLiteHeap > 0 {
-		pragmas = append(pragmas, fmt.Sprintf("hard_heap_limit: %d", lim.SQLiteHeap))
-	}
-	if o.MaxDBBytes > 0 {
-		pages := o.MaxDBBytes / pageSize(o.DBPath)
-		if pages < 1 {
-			pages = 1
+	for _, d := range dbs {
+		fmt.Fprintf(&b, "  - name: %s\n    backend: file\n    path: %s\n", d.Name, q(d.Path))
+		// rw: never create an empty file; the init container restores it first.
+		b.WriteString("    mode: rw\n    pragmas_preset: recommended\n")
+		var pragmas []string
+		if lim.SQLiteHeap > 0 {
+			// SQLite's heap limit is per process: with several databases they
+			// share it.
+			pragmas = append(pragmas, fmt.Sprintf("hard_heap_limit: %d", lim.SQLiteHeap))
 		}
-		pragmas = append(pragmas, fmt.Sprintf("max_page_count: %d", pages))
-	}
-	if len(pragmas) > 0 {
-		fmt.Fprintf(&b, "    pragmas: {%s}\n", strings.Join(pragmas, ", "))
-	}
-	b.WriteString("    pool: {max_open: 8, tx_lock: immediate, busy_timeout: 20s}\n")
-	if !o.Open {
-		b.WriteString("    grants:\n      - {principal: app, level: read-write}\n")
-		if o.ReadToken != "" {
-			b.WriteString("      - {principal: reader, level: read-only}\n")
+		maxDB := o.MaxDBBytes
+		if d.MaxDBBytes > 0 {
+			maxDB = d.MaxDBBytes
+		}
+		if maxDB > 0 {
+			pages := maxDB / pageSize(d.Path)
+			if pages < 1 {
+				pages = 1
+			}
+			pragmas = append(pragmas, fmt.Sprintf("max_page_count: %d", pages))
+		}
+		if len(pragmas) > 0 {
+			fmt.Fprintf(&b, "    pragmas: {%s}\n", strings.Join(pragmas, ", "))
+		}
+		b.WriteString("    pool: {max_open: 8, tx_lock: immediate, busy_timeout: 20s}\n")
+		if !o.Open {
+			rw, ro := principals(o, d.Name)
+			fmt.Fprintf(&b, "    grants:\n      - {principal: %s, level: read-write}\n", rw)
+			if d.ReadToken != "" {
+				fmt.Fprintf(&b, "      - {principal: %s, level: read-only}\n", ro)
+			}
 		}
 	}
+	// quicSQL's limits are server-wide; the session and concurrency caps
+	// count per database.
 	var limits []string
 	if lim.MaxResultBytes > 0 {
 		limits = append(limits, fmt.Sprintf("max_result_bytes: %d", lim.MaxResultBytes),
@@ -276,7 +320,7 @@ func Config(o Options) (string, error) {
 			fmt.Fprintf(&b, "  %s\n", l)
 		}
 	}
-	return b.String(), nil
+	return b.String()
 }
 
 // Exec writes the config and replaces this process with quicSQL, so quicSQL

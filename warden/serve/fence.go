@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -35,12 +36,14 @@ import (
 const (
 	fenceRetryAfter = "2" // seconds; a new writer takes a few seconds to start
 	fenceMsg        = "this replica is handing over: writes are refused, retry (another replica takes over)"
+	handedOverMsg   = "this database was handed over to another replica: retry (the other replica serves it)"
 	stoppingMsg     = "this replica is stopping: the database did not answer, retry (another replica takes over)"
 )
 
 // Fence is the gateway's write fence. The zero value is open. A nil *Fence is
 // never closed.
 type Fence struct {
+	retired  atomic.Bool // handed over for good: every request is refused
 	closed   atomic.Bool
 	inflight atomic.Int64 // requests let through to a write-capable endpoint while open
 }
@@ -57,12 +60,40 @@ func (f *Fence) Close(wait time.Duration) {
 	}
 }
 
+// Retire closes the fence for good, for a database another replica now owns
+// while this one keeps serving others (several databases): from then on the
+// gateway refuses every request to it, reads too, since its copy is stale.
+func (f *Fence) Retire() {
+	if f == nil {
+		return
+	}
+	f.retired.Store(true)
+	f.closed.Store(true)
+}
+
+// Retired reports whether the fence was retired.
+func (f *Fence) Retired() bool { return f != nil && f.retired.Load() }
+
+// closeAll closes fences at once, each waiting up to wait.
+func closeAll(fences []*Fence, wait time.Duration) {
+	var wg sync.WaitGroup
+	for _, f := range fences {
+		wg.Add(1)
+		go func() { defer wg.Done(); f.Close(wait) }()
+	}
+	wg.Wait()
+}
+
 // Closed reports whether the fence is up.
 func (f *Fence) Closed() bool { return f != nil && f.closed.Load() }
 
 // forward proxies r to quicSQL, unless the fence is up and r may write.
 func (g *Gateway) forward(w http.ResponseWriter, r *http.Request) {
-	f := g.opts.Fence
+	f := g.fenceFor(r.URL.Path)
+	if f.Retired() {
+		refuse(w, handedOverMsg)
+		return
+	}
 	ep := endpointOf(r.URL.Path)
 	if f == nil || r.Method != http.MethodPost || ep == "" {
 		g.proxy(w, r)

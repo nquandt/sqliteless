@@ -1,0 +1,11 @@
+server:
+  data_dir: "/data"
+listeners:
+  - {name: h1, transport: h1, address: "127.0.0.1:7776"}
+databases:
+  - name: app
+    backend: file
+    path: "/data/app.db"
+    mode: rw
+    pragmas_preset: recommended
+    pool: {max_open: 8, tx_lock: immediate, busy_timeout: 20s}
