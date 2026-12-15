@@ -91,7 +91,7 @@ func TestMultiConfig(t *testing.T) {
 		"bad name":        func(o *Options) { o.Databases[0].Name = "A" },
 		"reserved name":   func(o *Options) { o.Databases[0].Name = "export" },
 		"twice":           func(o *Options) { o.Databases[1].Name = "a" },
-		"open with token": func(o *Options) { o.Open = true },
+		"open, one token": func(o *Options) { o.Open = true; o.Databases[1].Token = "" },
 	}
 	for name, f := range bad {
 		o := multiOpts()
@@ -100,6 +100,11 @@ func TestMultiConfig(t *testing.T) {
 		if _, err := Config(o); err == nil {
 			t.Errorf("%s: want an error", name)
 		}
+	}
+	withTok := multiOpts()
+	withTok.Open = true // a token wins, as with one database
+	if c, err := Config(withTok); err != nil || !strings.Contains(c, "auth: [bearer]") {
+		t.Errorf("open with tokens: %v\n%s", err, c)
 	}
 	open := multiOpts()
 	open.Open = true
@@ -125,6 +130,7 @@ func TestMultiGatewayRouting(t *testing.T) {
 	defer st.Close()
 	u, _ := url.Parse(up.URL)
 	o := multiOpts()
+	o.Open = true // the tokens win
 	o.StatusURL = st.URL + "/status"
 	o.Databases[0].Fence, o.Databases[1].Fence = &Fence{}, &Fence{}
 	g := NewGateway(context.Background(), o, u, slog.New(slog.NewTextHandler(io.Discard, nil)))

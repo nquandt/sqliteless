@@ -112,6 +112,9 @@ func NewGateway(ctx context.Context, o Options, upstream *url.URL, log *slog.Log
 		g.dbs = map[string]*Database{}
 		for _, d := range o.Databases {
 			g.dbs[d.Name] = &d
+			if d.Token != "" || d.ReadToken != "" {
+				g.opts.Open = false // a token always means auth (see Config)
+			}
 		}
 	}
 	p := httputil.NewSingleHostReverseProxy(upstream)

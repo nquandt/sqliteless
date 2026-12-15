@@ -193,6 +193,11 @@ var nameRE = regexp.MustCompile(`^[a-z][a-z0-9_-]{0,62}$`)
 // Config renders the quicSQL YAML for o.
 func Config(o Options) (string, error) {
 	if o.Multi() {
+		for _, d := range o.Databases {
+			if d.Token != "" || d.ReadToken != "" {
+				o.Open = false // as with one database, a token always means auth
+			}
+		}
 		if err := checkMulti(o); err != nil {
 			return "", err
 		}

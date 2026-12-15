@@ -147,9 +147,6 @@ func checkMulti(o Options) error {
 				return fmt.Errorf("database %q: no internal tokens (Entra mode)", d.Name)
 			}
 		} else if o.Open {
-			if d.Token != "" || d.ReadToken != "" {
-				return fmt.Errorf("SQLITELESS_OPEN=true serves every database without auth; unset %s and %s", tok, rtok)
-			}
 			continue
 		} else if d.Token == "" {
 			return fmt.Errorf("set %s for database %q (or SQLITELESS_OPEN=true for local development)", tok, d.Name)
