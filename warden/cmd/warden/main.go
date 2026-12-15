@@ -264,7 +264,8 @@ func serveOptions(log *slog.Logger) serve.Options {
 //     server, and let the gate go.
 //
 // The server runs on its own context, so it keeps answering reads while the
-// tracker hands over; the tracker stops it (StopApp) before releasing the gate.
+// tracker hands over; the tracker stops quicSQL (StopApp) before releasing the
+// gate. The gateway stops last, when runAll returns.
 // If the server dies on its own, the tracker hands over and the process exits
 // with an error, so the platform restarts the replica. After a lease-break
 // handover (WARDEN_EXIT_AFTER_HANDOVER) the tracker stops the server and
@@ -285,10 +286,15 @@ func runAll(ctx context.Context, o serve.Options, c sqlitetrack.Config, log *slo
 	sctx, stopServe := context.WithCancel(context.Background())
 	defer stopServe()
 	serveDone := make(chan struct{})
-	var serveErr error
 	var serverDied atomic.Bool
+	// The gateway outlives quicSQL: it answers clients (503 once the fence is
+	// closed) until runAll returns, just before the process exits.
+	srv, serveErr := serve.Start(sctx, o, log)
+	defer srv.Close()
 	go func() {
-		serveErr = serve.Run(sctx, o, log)
+		if serveErr == nil {
+			serveErr = srv.Wait()
+		}
 		close(serveDone)
 	}()
 
