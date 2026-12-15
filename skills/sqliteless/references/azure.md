@@ -57,8 +57,12 @@ curl -s -H "Authorization: Bearer $DATABASE_TOKEN" "${DATABASE_URL}query" -d '{"
 
 - The app's code doesn't change: only `DATABASE_URL` and `DATABASE_TOKEN`.
 - The Azure database starts empty; the app's startup schema creates the
-  tables. Moving existing local rows isn't automated: export them with the
-  app, or re-create test data.
+  tables. To bring an existing SQLite file in (the local database, or one
+  restored from the app's own Litestream replica), use `warden import` once,
+  with the app stopped: see "Move an existing SQLite database in" in
+  docs/setup.md, section 6. Shared-key access is off, so it runs on the
+  user's machine signed in with `az login` (Storage Blob Data Contributor
+  on the storage account).
 - Hosting the app itself is up to the user (Container Apps, App Service,
   Static Web Apps + API, anywhere with HTTPS out). On Container Apps, store
   the token as a secret and reference it from the `DATABASE_TOKEN` env var.

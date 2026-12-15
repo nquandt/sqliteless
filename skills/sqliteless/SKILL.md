@@ -62,6 +62,17 @@ Tell the user in two or three lines what you're about to add, then go ahead.
    `{"columns":["1"],"rows":[[1]],...}` means it's up. The first start
    creates an empty database. If it doesn't answer within a minute,
    `docker compose logs sqlite` says why.
+4. If the app already has a SQLite file with data the user wants to keep,
+   import it once, before the app writes to sqliteless (only read, never
+   changed; refused if the sqliteless database already has tables):
+
+   ```bash
+   docker compose stop sqlite
+   docker compose run --rm -v "$PWD:/in:ro" sqlite import /in/<file>.db
+   docker compose start sqlite
+   ```
+
+   It logs each table's row count; compare them with the file.
 
 ## 3. Connect the app
 

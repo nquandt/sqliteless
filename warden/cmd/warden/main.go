@@ -11,6 +11,10 @@
 //	                                point-in-time copy; reads the live prefix
 //	                                only (no lease, no writes there)
 //	warden restore --list           what the history holds
+//	warden import [--replace] <file>
+//	                                a local SQLite file becomes the first
+//	                                state of the database (no instance may
+//	                                run on the prefix meanwhile)
 //
 //	warden quicsql --config <file>  quicSQL itself, when built in (build.sh)
 //
@@ -78,7 +82,7 @@ var quicsqlMain func()
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: warden serve|sqlite-init|sqlite-run|restore")
+		fmt.Fprintln(os.Stderr, "usage: warden serve|sqlite-init|sqlite-run|restore|import")
 		os.Exit(2)
 	}
 	if os.Args[1] == "quicsql" && quicsqlMain != nil {
@@ -123,7 +127,7 @@ func main() {
 		conn = fmt.Sprintf("DefaultEndpointsProtocol=%s;AccountName=%s;AccountKey=%s;BlobEndpoint=%s;",
 			strings.SplitN(endpoint, ":", 2)[0], account, key, endpoint)
 	}
-	if account == "" && conn == "" && (os.Args[1] == "sqlite-init" || os.Args[1] == "sqlite-run" || os.Args[1] == "restore") {
+	if account == "" && conn == "" && (os.Args[1] == "sqlite-init" || os.Args[1] == "sqlite-run" || os.Args[1] == "restore" || os.Args[1] == "import") {
 		fmt.Fprintln(os.Stderr, "warden: set AZURE_STORAGE_ACCOUNT (and AZURE_STORAGE_KEY, or use a managed identity)")
 		os.Exit(2)
 	}
@@ -193,6 +197,8 @@ func main() {
 		}
 	case "restore":
 		err = restoreCmd(ctx, sqliteConfig(), os.Args[2:])
+	case "import":
+		err = importCmd(ctx, sqliteConfig(), os.Args[2:])
 	case "sqlite-gate":
 		err = sqlitetrack.HoldGate(os.Args[2])
 	case "sqlite-init", "sqlite-run":
