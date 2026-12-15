@@ -11,6 +11,7 @@
 #   ./run.sh sqlite keepalive             as failfast, plus one keep-alive client: 503, not resets
 #   ./run.sh sqlite errors                SQLite errors reach the client through execute and batch
 #   ./run.sh sqlite import                warden import of a local file; refusals; --replace
+#   ./run.sh sqlite multidb               two databases: tokens, one handed over alone, rollout
 set -uo pipefail
 cd "$(dirname "$0")"
 TRACK=$1; SCEN=$2; ARG=${3:-}
@@ -321,6 +322,94 @@ scen_import() {
   [ $ok = true ]
 }
 
+# multidb (issue #15): one deployment serves two databases, "one" and "two",
+# each with its own token, prefix and lease. Tokens do not cross. Then B starts
+# with "two" only: A hands over "two" alone and keeps serving "one" (no failed
+# request on "one"). Then C starts with both: A and B hand over and exit by
+# themselves. Every acknowledged write of each database is on C.
+scen_multidb() {
+  [ "$TRACK" = sqlite ] || { echo "multidb: sqlite only" >&2; return 2; }
+  export RUN="$TRACK-multidb-$(date +%s)"
+  local PC=37775
+  cleanup; replica_rm rc
+  local T1=tok-one-0123456789abcdef T2=tok-two-0123456789abcdef R2=read-two-0123456789abcdef
+  local both="-e SQLITELESS_DATABASES=one,two -e SQLITELESS_TOKEN_ONE=$T1 -e SQLITELESS_TOKEN_TWO=$T2 -e SQLITELESS_READ_TOKEN_TWO=$R2"
+  code() { # PORT PATH TOKEN SQL   (HTTP status of a /query)
+    curl -s -o /dev/null -w '%{http_code}' -m 5 ${3:+-H "Authorization: Bearer $3"} "http://127.0.0.1:$1$2" -d "{\"sql\":\"$4\"}"; }
+  writer() { # NAME PORT DB TOKEN
+    echo "http://127.0.0.1:$2/$3/" > "$OUT/$RUN-$1.target"
+    AUTH_TOKEN=$4 node driver/writer.mjs sqlite "$OUT/$RUN-$1.target" "$OUT/$RUN-$1" 20 > /dev/null 2>&1 & }
+
+  local a; a=$(EXTRA_ENV="$both" Q_DB=one Q_TOKEN=$T1 up ra $PA) || return 1
+  code $PA /one/query $T1 "CREATE TABLE t(id INTEGER PRIMARY KEY, at TEXT)" >/dev/null
+  code $PA /two/query $T2 "CREATE TABLE t(id INTEGER PRIMARY KEY, at TEXT)" >/dev/null
+  code $PA /one/query $T1 "CREATE TABLE only_one(x)" >/dev/null
+  # Tokens and paths: "want got" pairs.
+  local iso
+  iso="200:$(code $PA /one/query $T1 'SELECT 1') 403:$(code $PA /two/query $T1 'SELECT 1') 403:$(code $PA /one/query $T2 'SELECT 1')"
+  iso="$iso 200:$(code $PA /two/query $R2 'SELECT 1') 403:$(code $PA /two/query $R2 'INSERT INTO t(at) VALUES (1)') 403:$(code $PA /one/query $R2 'SELECT 1')"
+  iso="$iso 401:$(code $PA /one/query '' 'SELECT 1') 404:$(code $PA /three/query $T1 'SELECT 1') 404:$(code $PA /query $T1 'SELECT 1')"
+  local isolated=true p; for p in $iso; do [ "${p%%:*}" = "${p#*:}" ] || isolated=false; done
+  # one's table is not in two (an SQL error comes back in the body).
+  curl -s -m 5 -H "Authorization: Bearer $T2" "http://127.0.0.1:$PA/two/query" -d '{"sql":"SELECT * FROM only_one"}' |
+    grep -q "no such table: only_one" || { isolated=false; iso="$iso only_one-in-two"; }
+
+  writer w1 $PA one $T1; local W1=$!
+  writer w2 $PA two $T2; local W2=$!
+  sleep 5
+  # B takes "two" only. Meanwhile probe "one" on A: it must keep answering.
+  ( while :; do echo "$(code $PA /one/query $T1 "INSERT INTO only_one VALUES (1)")"; sleep 0.1; done ) > "$OUT/$RUN-probe" 2>/dev/null &
+  local PROBE=$!
+  local b; b=$(EXTRA_ENV="-e SQLITELESS_DATABASES=two -e SQLITELESS_TOKEN_TWO=$T2" Q_DB=two Q_TOKEN=$T2 up rb $PB) || { kill $W1 $W2 $PROBE; return 1; }
+  echo "http://127.0.0.1:$PB/two/" > "$OUT/$RUN-w2.target"
+  sleep 5
+  kill $PROBE; wait $PROBE 2>/dev/null
+  local probes probe_bad; probes=$(wc -l < "$OUT/$RUN-probe"); probe_bad=$(grep -cv '^200$' "$OUT/$RUN-probe")
+  local a_up=false; exited ra || a_up=true
+  local two_on_a; two_on_a=$(code $PA /two/query $T2 'SELECT 1')
+  local alone=false; docker_logs_has ra "the other databases keep serving" && alone=true
+
+  # C takes both: A and B hand over everything and exit by themselves.
+  local c; c=$(EXTRA_ENV="$both" Q_DB=one Q_TOKEN=$T1 up rc $PC) || { kill $W1 $W2; return 1; }
+  echo "http://127.0.0.1:$PC/one/" > "$OUT/$RUN-w1.target"
+  echo "http://127.0.0.1:$PC/two/" > "$OUT/$RUN-w2.target"
+  local exits=false; wait_until 90 sh -c "docker inspect -f '{{.State.Status}}' ra rb | grep -vx exited | grep -q . && exit 1 || exit 0" && exits=true
+  local codes; codes=$(docker inspect -f '{{.Name}}={{.State.ExitCode}}' ra rb | tr '\n' ' ')
+  sleep 3
+  kill -TERM $W1 $W2; wait $W1 $W2 2>/dev/null
+  local v1 v2
+  v1=$(AUTH_TOKEN=$T1 node driver/verify.mjs sqlite "http://127.0.0.1:$PC/one/" "$OUT/$RUN-w1.acks")
+  v2=$(AUTH_TOKEN=$T2 node driver/verify.mjs sqlite "http://127.0.0.1:$PC/two/" "$OUT/$RUN-w2.acks")
+  # restore and import name the database with --db.
+  local rl="$OUT/$RUN-restore.log" restore=false
+  # shellcheck disable=SC2046
+  docker run --rm --network $NET $(common_env restore) -e WARDEN_PREFIX="db/$RUN/app" -e SQLITELESS_DATABASES=one,two \
+    sqliteless-sqlite restore --list > "$rl" 2>&1 && restore=wrong
+  if [ $restore = false ] && grep -q -- "--db" "$rl"; then
+    # shellcheck disable=SC2046
+    docker run --rm --network $NET $(common_env restore) -e WARDEN_PREFIX="db/$RUN/app" -e SQLITELESS_DATABASES=one,two \
+      sqliteless-sqlite restore --db two --list >> "$rl" 2>&1 &&
+    # shellcheck disable=SC2046
+    docker run --rm --network $NET $(common_env restore) -e WARDEN_PREFIX="db/$RUN/two" \
+      sqliteless-sqlite restore --list >> "$rl" 2>&1 && restore=true
+  fi
+  # A copy of two (restore --db) imported into one: refused, one's lease is held.
+  local held=false
+  # shellcheck disable=SC2046
+  docker run --rm --network $NET $(common_env import) -e WARDEN_PREFIX="db/$RUN/app" -e SQLITELESS_DATABASES=one,two \
+    --entrypoint /busybox/sh sqliteless-sqlite -c 'cd /tmp && /usr/local/bin/warden restore --db two -o x.db && /usr/local/bin/warden import --db one x.db' >> "$rl" 2>&1 ||
+    { tail -3 "$rl" | grep -q "lease is held" && held=true; }
+  replica_logs ra; replica_logs rb; replica_logs rc
+
+  local ok=false
+  [ $isolated = true ] && [ "$probe_bad" = 0 ] && [ "$probes" -gt 10 ] && [ $a_up = true ] && [ "$two_on_a" = 503 ] &&
+    [ $alone = true ] && [ $exits = true ] && echo "$v1" | grep -q '"lost":0,' && echo "$v2" | grep -q '"lost":0,' &&
+    [ $restore = true ] && [ $held = true ] && ok=true
+  record "{\"track\":\"$TRACK\",\"scenario\":\"multidb\",\"ok\":$ok,\"isolation\":\"$iso\",\"isolated\":$isolated,\"one_probes\":$probes,\"one_probe_failures\":$probe_bad,\"a_up_after_b\":$a_up,\"two_on_a\":$two_on_a,\"handed_over_alone\":$alone,\"a_b_exited\":$exits,\"exit_codes\":\"$codes\",\"restore_db\":\"$restore\",\"import_lease_held\":$held,\"a\":$a,\"b\":$b,\"c\":$c,\"w1\":$(cat "$OUT/$RUN-w1.json"),\"w2\":$(cat "$OUT/$RUN-w2.json"),\"verify1\":$v1,\"verify2\":$v2}"
+  [ -n "${KEEP:-}" ] || { cleanup; replica_rm rc; }
+  [ $ok = true ]
+}
+
 case "$SCEN" in
   rollout) scen_rollout ;;
   crash) scen_crash ;;
@@ -331,6 +420,7 @@ case "$SCEN" in
   keepalive) scen_keepalive ;;
   errors) scen_errors ;;
   import) scen_import ;;
+  multidb) scen_multidb ;;
   all)
     scen_rollout; scen_crash; scen_chain
     for mb in 10 100 1000; do scen_coldstart $mb; done ;;

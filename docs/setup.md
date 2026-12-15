@@ -731,6 +731,110 @@ litestream restore -o app.db <your replica URL>
 The restored file may hold Litestream's `_litestream_seq` and
 `_litestream_lock` tables; they are harmless.
 
+### Several databases in one deployment
+
+One deployment can serve several databases, one per app. Each has its own
+URL, tokens (or Entra roles), blob prefix, lease and restore history; they
+share the replica's CPU, memory and disk. A scaled-to-zero deployment wakes
+once for all of them, instead of one replica per app.
+
+List them in `SQLITELESS_DATABASES`, and give each its own tokens:
+
+```bash
+SQLITELESS_DATABASES=todo,notes
+SQLITELESS_TOKEN_TODO=<16+ chars>
+SQLITELESS_TOKEN_NOTES=<16+ chars>
+SQLITELESS_READ_TOKEN_NOTES=<16+ chars>   # optional
+```
+
+- **Names**: lowercase letters, digits and `-`, starting with a letter, at most
+  32 characters. A name is a URL path segment, a file name, a blob prefix and
+  part of a variable name (upper case, `-` as `_`: `todo-list` reads
+  `SQLITELESS_TOKEN_TODO_LIST`). quicSQL's endpoint names (`query`, `v2`,
+  `v3`, `export`, `backup`, `changeset`, `blob`, `changes`) are refused.
+- `SQLITELESS_DATABASES` replaces `SQLITELESS_DB`, `SQLITELESS_TOKEN` and
+  `SQLITELESS_READ_TOKEN`: set one form or the other. Every database needs
+  its own read-write token (unless `SQLITELESS_OPEN=true` and no token at
+  all), and no token may serve two databases. A bad setting stops the start
+  with a message that names it.
+- Without `SQLITELESS_DATABASES` nothing changes: one database, the same
+  variables, URLs and blob layout as before.
+
+**URLs.** Each database is at `/<name>/`:
+`https://<app>/todo/` for the todo app, `https://<app>/notes/` for the notes
+app. Use the full URL with the database and the trailing slash: with several
+databases, the short forms (`/v2/pipeline`, `/query` with no database) are
+refused with 404. A database's token works on that database only; on another
+one quicSQL answers 403. The gateway's own endpoints name the database with
+`?db=`: `GET /_sqliteless/status?db=todo`.
+
+**Entra.** The existing roles `Database.Read` and `Database.Write` still apply,
+to every database. For one database only, define and assign
+`Database.<name>.Read` and `Database.<name>.Write` (e.g. `Database.todo.Write`)
+on the same app registration. `SQLITELESS_TOKEN_<NAME>` must not be set in
+Entra mode.
+
+**Limits.** Each setting applies to each database: `SQLITELESS_MAX_SESSIONS`
+and `SQLITELESS_MAX_CONCURRENT_REQUESTS` count per database, and
+`SQLITELESS_MAX_DB_SIZE` caps each one (`SQLITELESS_MAX_DB_SIZE_<NAME>` sets
+one database's own cap). The transaction and statement timeouts are the same
+for all. Memory is shared: the replica's memory caps (results, requests,
+SQLite's heap) and the memory watchdog are for the whole replica, and the disk
+holds every database, so keep the size caps together to about half the disk.
+
+**Blob layout.** Database `<name>` lives beside `WARDEN_PREFIX`, at
+`<parent of WARDEN_PREFIX>/<name>`: with `WARDEN_PREFIX=db/myapp/app` the
+todo database is `db/myapp/todo` (its `ltx/` history, `lease` and
+`lease.handoff.json`). On the replica's disk it is `/data/todo/todo.db`. So a
+database named like the last part of `WARDEN_PREFIX` (`app` here) is the
+database a one-database deployment used: to add databases to a deployment,
+list its database first (`SQLITELESS_DATABASES=app,todo`) and give it its
+token as `SQLITELESS_TOKEN_APP`. Clients keep their URL (`/app/`).
+
+**Handovers.** A rollout replaces the whole replica: the new one takes every
+database's lease, the old one hands each over (fence, final upload, record,
+release) and exits once all are done. A lease break on one database only (an
+instance started with just that database) hands over that database alone:
+the replica keeps serving the others, and answers every request to the one
+it gave up with 503 and `Retry-After`. Its write gate stays shut until the
+replica stops, so no write can commit there after the handover. When every
+database has been handed over, the replica exits. A stop, a lost lease, the
+memory watchdog or a failed handover on any database hands over all of them
+and exits, as with one database.
+
+**Health.** On the health port, `/health` and `/ready` are for the replica:
+200 while every database it has not handed over is serving, and at least one
+is. A database being handed over, or with a lost lease, makes them 503. Each
+database has its own `/<name>/health`, `/<name>/ready` and `/<name>/status`.
+The Container Apps probes stay as they are.
+
+**Restore and import.** Name the database with `--db`, with the same settings
+as the deployment (`SQLITELESS_DATABASES`, `WARDEN_PREFIX`):
+
+```bash
+warden restore --db todo --list
+warden restore --db todo -o todo-before.db --timestamp 2026-12-14T09:30:00Z
+warden import --db notes notes.db
+```
+
+Or set `WARDEN_PREFIX` to the database's own prefix (`db/myapp/todo`) and
+leave `SQLITELESS_DATABASES` out. Either way only that database is read or
+written; an import is refused while the deployment runs (the database's
+lease is held), so stop it first, as with one database.
+
+**On Azure.** `DATABASES=todo,notes ./deploy/azure/deploy.sh` deploys them
+(it replaces `DATABASE_NAME`). With `AUTH=token` it generates a token per
+database and prints each once as `SQLITELESS_TOKEN_<NAME>=...`; pass them all
+again on a re-run, or they rotate. With `AUTH=entra`, `WRITERS` and `READERS`
+get the roles for every database; per-database roles you add to the app
+registration yourself.
+
+**Explorer.** It lists the databases; pick one at the top. In token mode it
+asks for that database's token.
+
+**Not supported**: several writers for one database, and the sidecar layout
+(`warden sqlite-init` / `sqlite-run`) with several databases.
+
 ### Durability: the upload interval, and what it costs
 
 **How writes reach Blob.** A write is acknowledged as soon as SQLite commits

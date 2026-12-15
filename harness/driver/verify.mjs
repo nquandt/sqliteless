@@ -17,7 +17,7 @@ if (track === "pg") {
   ids = (await c.query("SELECT id FROM t")).rows.map((r) => Number(r.id));
   await c.end();
 } else {
-  const c = createClient({ url: target });
+  const c = createClient({ url: target, authToken: process.env.AUTH_TOKEN || undefined });
   ids = (await c.execute("SELECT id FROM t")).rows.map((r) => Number(r.id));
   c.close();
 }

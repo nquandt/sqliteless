@@ -100,16 +100,28 @@ type Gateway struct {
 
 	// internal quicSQL bearer tokens (Entra mode), random per process
 	writeToken, readToken string
+
+	// dbs are the several databases by name (Options.Databases); nil with one.
+	dbs map[string]*Database
 }
 
 // NewGateway builds the handler. upstream is quicSQL's loopback URL.
 func NewGateway(ctx context.Context, o Options, upstream *url.URL, log *slog.Logger) *Gateway {
 	g := &Gateway{opts: o, log: log}
+	if o.Multi() {
+		g.dbs = map[string]*Database{}
+		for _, d := range o.Databases {
+			g.dbs[d.Name] = &d
+			if d.Token != "" || d.ReadToken != "" {
+				g.opts.Open = false // a token always means auth (see Config)
+			}
+		}
+	}
 	p := httputil.NewSingleHostReverseProxy(upstream)
 	p.Transport = upstreamTransport()
 	p.FlushInterval = -1 // stream backups and long responses as they come
 	p.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		if o.Fence.Closed() { // quicSQL is stopping or gone: no answer was sent yet
+		if g.fenceFor(r.URL.Path).Closed() { // quicSQL is stopping or gone: no answer was sent yet
 			refuse(w, stoppingMsg)
 			return
 		}
@@ -169,6 +181,10 @@ var rootPaths = map[string]bool{
 }
 
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if g.dbs != nil {
+		g.serveMulti(w, r)
+		return
+	}
 	if g.opts.Fence.Closed() {
 		// The replica is stopping: answer, then close the connection, so the
 		// client sends its next request on a new connection, which the
@@ -179,22 +195,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		r = r.Clone(r.Context())
 		r.URL.Path, r.URL.RawPath = "/"+g.opts.DBName+r.URL.Path, ""
 	}
-	switch {
-	case r.URL.Path == "/_explorer":
-		http.Redirect(w, r, explorerPrefix, http.StatusMovedPermanently)
-		return
-	case strings.HasPrefix(r.URL.Path, explorerPrefix):
-		if g.explorer == nil {
-			writeJSONErr(w, http.StatusNotFound, "the explorer is turned off (SQLITELESS_EXPLORER=true turns it on)")
-			return
-		}
-		g.explorer.ServeHTTP(w, r)
-		return
-	case r.URL.Path == configPath:
-		g.serveConfig(w)
-		return
-	case r.URL.Path == "/_health":
-		g.proxy(w, r)
+	if g.serveOwn(w, r) {
 		return
 	}
 
@@ -246,6 +247,28 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	g.forward(w, r)
 }
 
+// serveOwn answers the gateway's own paths (the explorer, its config, and
+// quicSQL's /_health), and reports whether r was one.
+func (g *Gateway) serveOwn(w http.ResponseWriter, r *http.Request) bool {
+	switch {
+	case r.URL.Path == "/_explorer":
+		http.Redirect(w, r, explorerPrefix, http.StatusMovedPermanently)
+	case strings.HasPrefix(r.URL.Path, explorerPrefix):
+		if g.explorer == nil {
+			writeJSONErr(w, http.StatusNotFound, "the explorer is turned off (SQLITELESS_EXPLORER=true turns it on)")
+			return true
+		}
+		g.explorer.ServeHTTP(w, r)
+	case r.URL.Path == configPath:
+		g.serveConfig(w)
+	case r.URL.Path == "/_health":
+		g.proxy(w, r)
+	default:
+		return false
+	}
+	return true
+}
+
 // tokenOK reports whether the request carries the read-write or read-only token.
 func (g *Gateway) tokenOK(r *http.Request) bool {
 	raw, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
@@ -263,7 +286,11 @@ func (g *Gateway) tokenOK(r *http.Request) bool {
 // serveStatus relays warden's /status (size, disk and memory against their
 // limits) from the health port.
 func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
-	u := g.opts.StatusURL
+	g.relayStatus(w, r, g.opts.StatusURL)
+}
+
+// relayStatus relays the status at u (default warden's /status).
+func (g *Gateway) relayStatus(w http.ResponseWriter, r *http.Request, u string) {
 	if u == "" {
 		u = "http://127.0.0.1:7790/status"
 	}
@@ -328,7 +355,7 @@ func (g *Gateway) mode() string {
 	switch {
 	case g.opts.Entra != nil:
 		return "entra"
-	case g.opts.Token != "":
+	case g.opts.Token != "" || (g.dbs != nil && !g.opts.Open):
 		return "token"
 	default:
 		return "open"
@@ -338,6 +365,10 @@ func (g *Gateway) mode() string {
 // serveConfig tells the explorer how to sign in. Nothing here is secret.
 func (g *Gateway) serveConfig(w http.ResponseWriter) {
 	cfg := map[string]any{"mode": g.mode(), "database": g.opts.DBName}
+	if g.dbs != nil {
+		cfg["database"] = g.opts.Databases[0].Name
+		cfg["databases"] = g.opts.DatabaseList()
+	}
 	if e := g.opts.Entra; e != nil {
 		cfg["clientId"] = e.ClientID
 		cfg["tenantId"] = e.TenantID
@@ -406,7 +437,7 @@ func Run(ctx context.Context, o Options, log *slog.Logger) error {
 // Server is quicSQL and the gateway in front of it (see Start).
 type Server struct {
 	ctx    context.Context
-	fence  *Fence
+	fences []*Fence
 	srv    *http.Server
 	cmd    *exec.Cmd
 	exited chan error
@@ -432,9 +463,24 @@ func Start(ctx context.Context, o Options, log *slog.Logger) (*Server, error) {
 	if o.Fence == nil {
 		o.Fence = &Fence{}
 	}
+	fences := []*Fence{o.Fence}
+	if o.Multi() {
+		o.Databases = slices.Clone(o.Databases)
+		fences = nil
+		for i := range o.Databases {
+			d := &o.Databases[i]
+			if d.Fence == nil {
+				d.Fence = &Fence{}
+			}
+			fences = append(fences, d.Fence)
+			if o.Entra != nil { // the gateway's own tokens for each database
+				d.Token, d.ReadToken = randomToken(), randomToken()
+			}
+		}
+	}
 
 	g := NewGateway(context.WithoutCancel(ctx), o, &url.URL{Scheme: "http", Host: o.Listen}, log)
-	if o.Entra != nil {
+	if o.Entra != nil && !o.Multi() {
 		g.writeToken, g.readToken = randomToken(), randomToken()
 		o.Token, o.ReadToken = g.writeToken, g.readToken
 	}
@@ -455,7 +501,7 @@ func Start(ctx context.Context, o Options, log *slog.Logger) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Server{ctx: ctx, fence: o.Fence, exited: make(chan error, 1),
+	s := &Server{ctx: ctx, fences: fences, exited: make(chan error, 1),
 		srv: &http.Server{Handler: g, ReadHeaderTimeout: 10 * time.Second}}
 	go func() { _ = s.srv.Serve(ln) }()
 
@@ -484,7 +530,7 @@ func (s *Server) Wait() error {
 	select {
 	case err = <-s.exited:
 	case <-s.ctx.Done():
-		s.fence.Close(time.Second)
+		closeAll(s.fences, time.Second)
 		_ = s.cmd.Process.Signal(syscall.SIGTERM)
 		err = <-s.exited
 	}

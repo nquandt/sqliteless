@@ -1,0 +1,24 @@
+server:
+  data_dir: "/nonexistent"
+listeners:
+  - {name: h1, transport: h1, address: "127.0.0.1:7776", auth: [bearer]}
+auth:
+  principals:
+    - {name: app, methods: [{bearer: {token_hash: "7057eff6cc991025432444437b9a2f767978597f7150752d579c3fc90aae04ae"}}]}
+databases:
+  - name: todo
+    backend: file
+    path: "/nonexistent/todo.db"
+    mode: rw
+    pragmas_preset: recommended
+    pragmas: {hard_heap_limit: 67108864, max_page_count: 131072}
+    pool: {max_open: 8, tx_lock: immediate, busy_timeout: 20s}
+    grants:
+      - {principal: app, level: read-write}
+limits:
+  max_result_bytes: 16777216
+  max_request_bytes: 16777216
+  max_export_bytes: 67108864
+  tx_idle_timeout: 5s
+  max_sessions_per_db: 200
+  max_concurrent_per_db: 32

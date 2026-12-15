@@ -11,6 +11,9 @@
 //	                                point-in-time copy; reads the live prefix
 //	                                only (no lease, no writes there)
 //	warden restore --list           what the history holds
+//	warden restore|import --db <name> ...
+//	                                with several databases (SQLITELESS_DATABASES):
+//	                                the database to restore or import into
 //	warden import [--replace] <file>
 //	                                a local SQLite file becomes the first
 //	                                state of the database (no instance may
@@ -183,25 +186,44 @@ func main() {
 		}
 	}
 
+	// Several databases (SQLITELESS_DATABASES), or nil: one, as always.
+	names := databaseNames()
+
 	var err error
 	switch os.Args[1] {
 	case "serve":
 		o := serveOptions(log)
 		o.MemoryLimit, o.MaxDBBytes = memLimit, maxDB
-		if account == "" && conn == "" {
+		if names != nil {
+			multiServeOptions(&o, names)
+		}
+		switch {
+		case account == "" && conn == "":
 			// Server only: the sidecar layout (or a local file with no Blob).
 			err = serve.Run(ctx, o, log)
-		} else {
+		case names != nil:
+			err = runMany(ctx, o, sqliteConfig(), log)
+		default:
 			// Single container: restore, serve, replicate, hand over.
 			err = runAll(ctx, o, sqliteConfig(), log)
 		}
-	case "restore":
-		err = restoreCmd(ctx, sqliteConfig(), os.Args[2:])
-	case "import":
-		err = importCmd(ctx, sqliteConfig(), os.Args[2:])
+	case "restore", "import":
+		c, args, perr := pickDB(sqliteConfig(), names, os.Args[2:])
+		switch {
+		case perr != nil:
+			err = perr
+		case os.Args[1] == "restore":
+			err = restoreCmd(ctx, c, args)
+		default:
+			err = importCmd(ctx, c, args)
+		}
 	case "sqlite-gate":
 		err = sqlitetrack.HoldGate(os.Args[2])
 	case "sqlite-init", "sqlite-run":
+		if names != nil {
+			err = fmt.Errorf("%s: several databases (%s) run in one container only (warden serve)", os.Args[1], serve.EnvDatabases)
+			break
+		}
 		c := sqliteConfig()
 		if os.Args[1] == "sqlite-init" {
 			err = sqlitetrack.Init(ctx, c)
